@@ -77,15 +77,57 @@ jobs:
           dist\PhotoDuplicateFinder\photodup-cli.exe --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+      - name: Build single-file exe
+        working-directory: ${{ env.SRC }}
+        run: python -m PyInstaller --noconfirm --clean --distpath dist-onefile photodup-onefile.spec
+
+      - name: Check the single-file exe
+        working-directory: ${{ env.SRC }}
+        timeout-minutes: 5
+        run: |
+          $p = Start-Process dist-onefile\PhotoDuplicateFinder.exe -ArgumentList '--smoke' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "Self-test of the single-file exe failed ($($p.ExitCode)), see the logs artifact"; exit 1 }
+          dist-onefile\photodup-cli.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       - name: Pack
         working-directory: ${{ env.SRC }}
-        run: Compress-Archive -Force -Path dist\PhotoDuplicateFinder -DestinationPath dist\PhotoDuplicateFinder-win64.zip
+        run: |
+          Compress-Archive -Force -Path dist\PhotoDuplicateFinder -DestinationPath dist\PhotoDuplicateFinder-win64.zip
+          Copy-Item dist-onefile\PhotoDuplicateFinder.exe dist\PhotoDuplicateFinder-win64-onefile.exe
+          Copy-Item dist-onefile\photodup-cli.exe dist\photodup-cli-win64-onefile.exe
+
+      - name: Report sizes
+        working-directory: ${{ env.SRC }}
+        run: |
+          $mb = { param($b) '{0:N1} MB' -f ($b / 1MB) }
+          $folder = (Get-ChildItem dist\PhotoDuplicateFinder -Recurse -File | Measure-Object Length -Sum).Sum
+          $lines = @('## Sizes', '', '| What | Size |', '|---|---|',
+            "| Folder build, unpacked | $(& $mb $folder) |",
+            "| Folder build, zip | $(& $mb (Get-Item dist\PhotoDuplicateFinder-win64.zip).Length) |",
+            "| Single-file PhotoDuplicateFinder.exe | $(& $mb (Get-Item dist-onefile\PhotoDuplicateFinder.exe).Length) |",
+            "| Single-file photodup-cli.exe | $(& $mb (Get-Item dist-onefile\photodup-cli.exe).Length) |",
+            '', '### Largest files of the folder build', '', '| File | Size |', '|---|---|')
+          $root = (Resolve-Path dist\PhotoDuplicateFinder).Path
+          Get-ChildItem dist\PhotoDuplicateFinder -Recurse -File | Sort-Object Length -Descending | Select-Object -First 20 |
+            ForEach-Object { $lines += "| $($_.FullName.Substring($root.Length + 1)) | $(& $mb $_.Length) |" }
+          $lines | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          $lines | Write-Host
 
       - name: Upload program
         uses: actions/upload-artifact@v4
         with:
           name: PhotoDuplicateFinder-win64
           path: ${{ env.SRC }}/dist/PhotoDuplicateFinder
+          retention-days: 30
+
+      - name: Upload single-file program
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoDuplicateFinder-win64-onefile
+          path: |
+            ${{ env.SRC }}/dist-onefile/PhotoDuplicateFinder.exe
+            ${{ env.SRC }}/dist-onefile/photodup-cli.exe
           retention-days: 30
 
       - name: Collect logs on failure
@@ -107,4 +149,4 @@ jobs:
         working-directory: ${{ env.SRC }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" dist\PhotoDuplicateFinder-win64.zip --title "${{ github.ref_name }}" --generate-notes
+        run: gh release create "${{ github.ref_name }}" dist\PhotoDuplicateFinder-win64.zip dist\PhotoDuplicateFinder-win64-onefile.exe dist\photodup-cli-win64-onefile.exe --title "${{ github.ref_name }}" --generate-notes
