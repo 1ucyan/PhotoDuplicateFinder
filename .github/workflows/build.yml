@@ -1,4 +1,4 @@
-# Builds the Windows program on GitHub's servers.
+# Builds the Windows program on GitHub's servers. 
 # Works with either repository layout:
 #   - the project files themselves (app.py at the top of the repository), or
 #   - just the source archive PhotoDuplicateFinder*.zip (handy when uploading from a phone).
