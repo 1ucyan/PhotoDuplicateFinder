@@ -1,0 +1,385 @@
+"""Tests for the 3.0 features: prefilter, parallel hashing, rename-proof cache, retention,
+quarantine / hard links / undo, companions, rules, folders, import check, pixel keys, CLI."""
+import hashlib
+import io
+import json
+import os
+import struct
+import tempfile
+import unittest
+import zlib
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from photodup import actions, cli, db, fsutil, plan, queries, settings
+from photodup.folders import folder_overlaps
+from photodup.imaging import jpeg_pixel_key, png_pixel_key
+from photodup.importcheck import copy_missing, import_check
+from photodup.scan import scan
+from photodup.similar import cluster_hashes
+
+BIG = 300 * 1024  # larger than 2 * PARTIAL_SPAN
+
+
+def blob(seed, size=BIG):
+    out = bytearray()
+    counter = 0
+    while len(out) < size:
+        out += hashlib.sha256(f'{seed}:{counter}'.encode()).digest()
+        counter += 1
+    return bytes(out[:size])
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.root = self.base / 'photos'
+        self.root.mkdir()
+        self.db = self.base / 'test.sqlite3'
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, rel, data):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        return p
+
+    def scan(self, **kw):
+        kw.setdefault('_hasher', hashlib.sha256)
+        return scan(self.db, [self.root], **kw)
+
+    def metrics(self, sid):
+        with db.connect(self.db) as con:
+            return dict(queries.metrics(con, sid))
+
+    def summary(self, sid):
+        with db.connect(self.db) as con:
+            return dict(queries.summary(con, sid))
+
+    def first_group(self, sid):
+        with db.connect(self.db) as con:
+            gid = next(queries.group_rows(con, sid))['id']
+            return gid, [dict(r) for r in queries.members(con, gid)]
+
+
+class OptimizationTests(Base):
+    def test_prefilter_skips_files_with_different_ends(self):
+        same = blob('x')
+        self.write('a.jpg', same)
+        self.write('b.jpg', same)
+        self.write('c.jpg', blob('y'))           # same size, different content
+        sid = self.scan()
+        m = self.metrics(sid)
+        self.assertEqual((m['partial_reads'], m['hash_reads']), (3, 2))
+        self.assertEqual(self.summary(sid)['groups'], 1)
+        with db.connect(self.db) as con:
+            status = con.execute("SELECT status FROM files WHERE path LIKE '%c.jpg'").fetchone()[0]
+        self.assertEqual(status, 'unique_partial')
+
+    def test_same_ends_different_middle(self):
+        a = blob('x')
+        b = a[:BIG // 2] + b'Z' + a[BIG // 2 + 1:]
+        self.write('a.jpg', a)
+        self.write('b.jpg', b)
+        self.assertEqual(self.summary(self.scan())['groups'], 0)
+
+    def test_parallel_matches_sequential(self):
+        for i in range(6):
+            self.write(f'd{i}/x.jpg', blob(i % 3))
+        one = self.summary(self.scan(threads=1, incremental=False))
+        four = self.summary(self.scan(threads=4, incremental=False))
+        self.assertEqual({k: one[k] for k in ('groups', 'copies')}, {k: four[k] for k in ('groups', 'copies')})
+        self.assertEqual(four['groups'], 3)
+
+    def test_cache_survives_rename(self):
+        self.write('a.jpg', b'same')
+        p = self.write('b.jpg', b'same')
+        self.scan()
+        p.rename(self.root / 'renamed.jpg')
+        m = self.metrics(self.scan())
+        self.assertEqual((m['hash_reads'], m['identity_hits']), (0, 1))
+
+    def test_history_retention_keeps_log(self):
+        self.write('a.jpg', b'same')
+        self.write('b.jpg', b'same')
+        sids = [self.scan(keep_scans=2) for _ in range(4)]
+        with db.connect(self.db) as con:
+            left = [r['id'] for r in queries.history(con)]
+            self.assertEqual(left, sids[-1:-3:-1])
+            self.assertEqual(con.execute('SELECT COUNT(DISTINCT scan_id) FROM files').fetchone()[0], 2)
+
+    def test_garbage_collection(self):
+        self.write('a.jpg', b'same')
+        p = self.write('b.jpg', b'same')
+        self.scan()
+        p.unlink()
+        self.scan()
+        with db.connect(self.db) as con:
+            paths = [r[0] for r in con.execute('SELECT path FROM hash_cache')]
+            self.assertFalse(any(x.endswith('b.jpg') for x in paths))
+            self.assertEqual(con.execute('SELECT COUNT(*) FROM comparison_cache').fetchone()[0], 0)
+
+    def test_auto_threads_never_crashes(self):
+        self.assertIn(fsutil.auto_threads([str(self.root)]), (1, 4))
+
+
+class ActionTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.keep = self.write('keep/IMG_1.HEIC', b'photo')
+        self.copy = self.write('copy/IMG_1.HEIC', b'photo')
+        self.qdir = self.base / 'quarantine'
+
+    def run_action(self, action, **kw):
+        sid = self.scan()
+        gid, rows = self.first_group(sid)
+        keeper = next(r for r in rows if r['path'] == str(self.keep))
+        actions.set_reference(self.db, sid, gid, keeper['id'])
+        target = next(r for r in rows if r['path'] == str(self.copy))
+        return sid, actions.trash_duplicates(self.db, sid, gid, [target['id']], action=action,
+                                             quarantine_dir=str(self.qdir), **kw)
+
+    def test_quarantine_and_undo(self):
+        sid, r = self.run_action('quarantine')
+        self.assertEqual(r['moved'], 1)
+        self.assertFalse(self.copy.exists())
+        moved = list(self.qdir.rglob('IMG_1.HEIC'))
+        self.assertEqual(len(moved), 1)
+        u = actions.undo_batch(self.db, r['batch'])
+        self.assertEqual(u['restored'], 1)
+        self.assertEqual(self.copy.read_bytes(), b'photo')
+
+    def test_hardlink_and_undo(self):
+        try:
+            os.link(self.keep, self.base / 'probe')
+        except OSError:
+            self.skipTest('hardlinks unavailable')
+        sid, r = self.run_action('hardlink')
+        self.assertEqual(r['moved'], 1)
+        self.assertTrue(os.path.samefile(self.keep, self.copy))
+        self.assertEqual(self.summary(sid)['groups'], 0)
+        actions.undo_batch(self.db, r['batch'])
+        self.assertFalse(os.path.samefile(self.keep, self.copy))
+        self.assertEqual(self.copy.read_bytes(), b'photo')
+
+    def test_companions_move_with_identical_twin(self):
+        self.write('keep/IMG_1.MOV', b'video')
+        self.write('copy/IMG_1.MOV', b'video')
+        self.write('keep/IMG_1.AAE', b'edit')
+        self.write('copy/IMG_1.AAE', b'edit')
+        _, r = self.run_action('quarantine')
+        self.assertEqual((r['moved'], r['companions']), (1, 2))
+        self.assertEqual(sorted(p.name for p in (self.root / 'copy').iterdir()), [])
+        self.assertTrue((self.root / 'keep/IMG_1.MOV').exists())
+
+    def test_moved_companion_leaves_its_group(self):
+        self.write('keep/IMG_1.MOV', b'video')
+        self.write('copy/IMG_1.MOV', b'video')
+        sid, r = self.run_action('quarantine', )
+        self.assertEqual(r['companions'], 1)
+        self.assertEqual(self.summary(sid)['groups'], 0)  # the MOV group lost its moved member
+
+    def test_copy_with_unique_live_video_is_skipped(self):
+        self.write('copy/IMG_1.MOV', b'only copy of the video')
+        _, r = self.run_action('quarantine')
+        self.assertEqual((r['moved'], r['failed']), (0, 1))
+        self.assertTrue(self.copy.exists())
+
+    def test_companions_can_be_disabled(self):
+        self.write('copy/IMG_1.MOV', b'only copy of the video')
+        _, r = self.run_action('quarantine', companions=False)
+        self.assertEqual(r['moved'], 1)
+        self.assertTrue((self.root / 'copy/IMG_1.MOV').exists())
+
+    def test_remove_similar_checks_signature(self):
+        other = self.write('other.jpg', b'other')
+        st = os.stat(other)
+        entry = dict(path=str(other), size=st.st_size, mtime_ns=st.st_mtime_ns, ino=st.st_ino)
+        other.write_bytes(b'changed!')
+        r = actions.remove_files(self.db, 0, [entry], str(self.keep), action='quarantine', quarantine_dir=str(self.qdir))
+        self.assertEqual(r['failed'], 1)
+        self.assertTrue(other.exists())
+        with self.assertRaises(ValueError):
+            actions.remove_files(self.db, 0, [entry], str(self.keep), action='hardlink')
+
+
+class PlanTests(Base):
+    def test_rules_pick_keeper(self):
+        self.write('Archive/2019/a.jpg', b'one')
+        self.write('Downloads/a.jpg', b'one')
+        self.write('Downloads/a (1).jpg', b'one')
+        self.write('x/b copy.jpg', b'two')
+        self.write('x/y/b.jpg', b'two')
+        sid = self.scan()
+        rules = plan.Rules(keep_folders=[str(self.root / 'Archive')])
+        with db.connect(self.db) as con:
+            items = {Path(it.keeper['path']).name: it for it in plan.build_plan(con, sid, rules)}
+        self.assertEqual(set(items), {'a.jpg', 'b.jpg'})
+        self.assertIn('Archive', items['a.jpg'].keeper['path'])
+        self.assertEqual(len(items['a.jpg'].targets), 2)
+
+    def test_apply_plan(self):
+        self.write('Archive/a.jpg', b'one')
+        self.write('Downloads/a.jpg', b'one')
+        sid = self.scan()
+        rules = plan.Rules(keep_folders=[str(self.root / 'Archive')])
+        with db.connect(self.db) as con:
+            items = plan.plan_items(plan.build_plan(con, sid, rules))
+        r = actions.apply_plan(self.db, sid, items, action='quarantine', quarantine_dir=str(self.base / 'q'))
+        self.assertEqual(r['moved'], 1)
+        self.assertTrue((self.root / 'Archive/a.jpg').exists())
+        self.assertFalse((self.root / 'Downloads/a.jpg').exists())
+
+    def test_copy_name_detection(self):
+        self.assertTrue(plan.looks_like_copy('IMG_1 (2).jpg'))
+        self.assertTrue(plan.looks_like_copy('Фото — копия.jpg'))
+        self.assertFalse(plan.looks_like_copy('IMG_1234.jpg'))
+
+
+class FolderAndImportTests(Base):
+    def test_folder_overlap(self):
+        for i in range(3):
+            self.write(f'Photos/{i}.jpg', f'p{i}'.encode())
+            self.write(f'Backup/{i}.jpg', f'p{i}'.encode())
+        self.write('Photos/only.jpg', b'only')
+        sid = self.scan()
+        with db.connect(self.db) as con:
+            o = {(Path(x.folder).name, Path(x.other).name): x for x in folder_overlaps(con, sid)}
+        self.assertEqual(o[('Backup', 'Photos')].percent, 100.0)
+        self.assertEqual(o[('Photos', 'Backup')].percent, 75.0)
+
+    def test_import_check_and_copy(self):
+        self.write('2024/a.jpg', b'archived')
+        card = self.base / 'card'
+        (card / 'DCIM').mkdir(parents=True)
+        (card / 'DCIM/a.jpg').write_bytes(b'archived')
+        (card / 'DCIM/b.jpg').write_bytes(b'new photo')
+        (card / 'DCIM/c.jpg').write_bytes(b'archiveX')  # same size as a.jpg, other content
+        r = import_check(self.db, str(card), [str(self.root)], _hasher=hashlib.sha256)
+        self.assertEqual([Path(s).name for s, _ in r.found], ['a.jpg'])
+        self.assertEqual(sorted(Path(m['path']).name for m in r.missing), ['b.jpg', 'c.jpg'])
+        dest = self.base / 'import'
+        done, failed = copy_missing([m['path'] for m in r.missing], str(card), str(dest))
+        self.assertEqual((len(done), failed), (2, []))
+        self.assertEqual((dest / 'DCIM/b.jpg').read_bytes(), b'new photo')
+        done, _ = copy_missing([str(card / 'DCIM/b.jpg')], str(card), str(dest))
+        self.assertTrue(done[0][1].endswith('b (2).jpg'))  # never overwrites
+
+
+def _jpeg(app1, scan_data):
+    seg = lambda m, body: b'\xff' + bytes([m]) + struct.pack('>H', len(body) + 2) + body
+    return (b'\xff\xd8' + seg(0xE1, app1) + seg(0xDB, b'\x00' * 65) + seg(0xC0, b'\x08\x00\x10\x00\x10\x01\x01\x11\x00')
+            + seg(0xDA, b'\x01\x01\x00\x00\x3f\x00') + scan_data + b'\xff\xd9')
+
+
+def _png(text, idat):
+    chunk = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', b'\x00\x00\x00\x01\x00\x00\x00\x01\x08\x00\x00\x00\x00')
+            + chunk(b'tEXt', text) + chunk(b'IDAT', idat) + chunk(b'IEND', b''))
+
+
+class ImageKeyTests(unittest.TestCase):
+    def test_jpeg_metadata_ignored(self):
+        a = jpeg_pixel_key(_jpeg(b'Exif\x00\x00one', b'\x12\x34\xff\x00\x56'))
+        b = jpeg_pixel_key(_jpeg(b'Exif\x00\x00another camera', b'\x12\x34\xff\x00\x56'))
+        c = jpeg_pixel_key(_jpeg(b'Exif\x00\x00one', b'\x12\x35\xff\x00\x56'))
+        self.assertIsNotNone(a)
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, c)
+
+    def test_png_metadata_ignored(self):
+        idat = zlib.compress(b'\x00\x80')
+        self.assertEqual(png_pixel_key(_png(b'Comment\x00one', idat)), png_pixel_key(_png(b'Comment\x00two', idat)))
+        self.assertNotEqual(png_pixel_key(_png(b'x', idat)), png_pixel_key(_png(b'x', zlib.compress(b'\x00\x81'))))
+
+    def test_clustering(self):
+        items = [{'path': 'a', 'dhash': '0' * 16}, {'path': 'b', 'dhash': '0' * 15 + '7'},
+                 {'path': 'c', 'dhash': 'f' * 16}]
+        clusters = cluster_hashes(items, 3)
+        self.assertEqual([[m['path'] for m in c] for c in clusters], [['a', 'b']])
+        self.assertEqual(cluster_hashes(items, 2), [])
+
+
+class SettingsAndCliTests(Base):
+    def test_settings_roundtrip(self):
+        with db.connect(self.db) as con:
+            settings.save(con, keep_scans=3, rules={'keep_folders': ['D:/x'], 'remove_folders': [], 'prefer': []})
+        with db.connect(self.db) as con:
+            cfg = settings.load(con)
+        self.assertEqual(cfg['keep_scans'], 3)
+        self.assertEqual(cfg['rules']['keep_folders'], ['D:/x'])
+        self.assertEqual(cfg['action'], 'trash')
+
+    def test_cli_plan_is_dry_run(self):
+        self.write('a/x.jpg', b'same')
+        self.write('b/x.jpg', b'same')
+        self.scan()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = cli.main(['--db', str(self.db), '--quiet', 'plan', '--keep-folder', str(self.root / 'a')])
+        self.assertEqual(code, 0)
+        self.assertIn('пробный запуск', out.getvalue())
+        self.assertTrue((self.root / 'b/x.jpg').exists())
+
+    def test_cli_history_json(self):
+        self.write('a.jpg', b'x')
+        self.scan()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cli.main(['--db', str(self.db), '--json', 'history'])
+        self.assertEqual(json.loads(out.getvalue())[0]['status'], 'complete')
+
+
+class WindowsStatTests(Base):
+    """On Windows os.fstat puts the metadata change time into st_ctime, os.stat the creation time."""
+
+    def fake_fstat(self, shift):
+        """os.fstat as Windows reports it: st_ctime unlike os.stat, the path's ctime in st_birthtime.
+
+        The path value is looked up by file identity, so the fake behaves the same on Linux and on
+        real Windows (where os.fstat already differs from os.stat).
+        """
+        real = os.fstat
+        path_ctime = {}
+        for p in self.root.rglob('*'):
+            st = os.stat(p)
+            path_ctime[st.st_dev, st.st_ino] = st.st_ctime_ns
+
+        def fstat(fd):
+            st = real(fd)
+            fields = {k: getattr(st, k) for k in dir(st) if k.startswith('st_')}
+            fields['st_birthtime_ns'] = path_ctime[st.st_dev, st.st_ino]
+            fields['st_ctime_ns'] = fields['st_birthtime_ns'] + shift
+            return SimpleNamespace(**fields)
+        return mock.patch.object(fsutil.os, 'fstat', fstat)
+
+    def test_ctime_mismatch_between_stat_and_fstat_is_tolerated(self):
+        self.write('a/x.jpg', blob(1))
+        self.write('b/x.jpg', blob(1))
+        with self.fake_fstat(12345):
+            summary = self.summary(self.scan(incremental=False))
+        self.assertEqual((summary['groups'], summary['errors']), (1, 0))
+
+    def test_real_change_is_still_detected(self):
+        p = self.write('a/x.jpg', blob(1))
+        row = fsutil.snapshot(str(p))
+        row['mtime_ns'] += 1
+        with self.assertRaises(fsutil.Changed):
+            fsutil.digest(row, lambda: None, hashlib.sha256)
+
+    def test_unrelated_ctime_is_rejected(self):
+        p = self.write('a/x.jpg', blob(1))
+        row = fsutil.snapshot(str(p))
+        row['ctime_ns'] += 7
+        with self.fake_fstat(12345), mock.patch.object(fsutil, 'check_path', lambda r: None):
+            with self.assertRaises(fsutil.Changed):
+                fsutil.digest(row, lambda: None, hashlib.sha256)
+
+
+if __name__ == '__main__':
+    unittest.main()

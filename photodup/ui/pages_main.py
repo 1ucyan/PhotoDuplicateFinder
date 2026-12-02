@@ -1,0 +1,429 @@
+"""Pages: scanning and per-group review."""
+import os
+
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QHeaderView, QLineEdit,
+                               QSplitter, QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+
+from .. import actions, queries
+from ..scan import scan
+from .widgets import (FolderList, LightTable, PhotoCard, ask, button, count, date_of, error, hrow, human, info,
+                      label, panel)
+
+ACTION_ITEMS = list(actions.ACTIONS.items())
+
+
+class Page(QWidget):
+    key = ''
+    nav_title = ''
+
+    def __init__(self, ctx, loader, nav):
+        super().__init__()
+        self.ctx, self.loader, self.nav = ctx, loader, nav
+        self.root = QVBoxLayout(self)
+        self.root.setContentsMargins(32, 28, 32, 20)
+        self.root.setSpacing(16)
+        self.busy_widgets = []
+        ctx.busy_changed.connect(self._busy)
+
+    def header(self, title, lead=None):
+        self.root.addWidget(label(title, 'H1'))
+        if lead:
+            w = label(lead, 'Muted', wrap=True)
+            w.setMaximumWidth(760)
+            self.root.addWidget(w)
+
+    def _busy(self, busy):
+        for w in self.busy_widgets:
+            w.setEnabled(not busy)
+        self.busy_changed(busy)
+
+    def busy_changed(self, busy):
+        pass
+
+    def activate(self):
+        """Called when the page becomes visible."""
+
+
+def action_combo(ctx, allow_hardlink=True):
+    combo = QComboBox()
+    for key, title in ACTION_ITEMS:
+        if key == 'hardlink' and not allow_hardlink:
+            continue
+        combo.addItem(title, key)
+    i = combo.findData(ctx.cfg['action'])
+    combo.setCurrentIndex(max(0, i))
+    combo.setToolTip('Корзина: восстановление средствами Windows.\n'
+                     'Карантин: папка на том же диске, файлы можно вернуть кнопкой в журнале.\n'
+                     'Жёсткая ссылка: место освобождается, а файл остаётся во всех папках.\n'
+                     'Изменение одной ссылки меняет и остальные.')
+    return combo
+
+
+def result_text(r, action):
+    parts = [f"{actions.ACTIONS[action]}: {count(r['moved'], 'файл', 'файла', 'файлов')}, {human(r['bytes'])}."]
+    if r.get('companions'):
+        parts.append(f"Вместе с ними: {count(r['companions'], 'сопутствующий файл', 'сопутствующих файла', 'сопутствующих файлов')}.")
+    if r.get('failed'):
+        parts.append(f"Пропущено: {r['failed']}. Причины — в журнале.")
+    if r.get('skipped_groups'):
+        parts.append(f"Группы, изменившиеся после поиска: {r['skipped_groups']}.")
+    if r.get('stopped'):
+        parts.append('Операция остановлена: результат одного файла не удалось подтвердить. Проверьте журнал и выполните поиск заново.')
+    elif r.get('cancelled'):
+        parts.append('Остановлено по вашей команде.')
+    if action == 'quarantine' and r['moved']:
+        parts.append('Вернуть файлы можно в журнале.')
+    return '\n'.join(parts)
+
+
+# --- scan ----------------------------------------------------------------------------------
+
+class ScanPage(Page):
+    key, nav_title = 'scan', 'Поиск'
+
+    def __init__(self, ctx, loader, nav):
+        super().__init__(ctx, loader, nav)
+        self.header('Найти дубликаты',
+                    'Программа сравнивает файлы байт в байт. Пока вы не решите, что убрать, на диске ничего не меняется.')
+        box, lay = panel()
+        lay.addWidget(label('Где искать', 'H2'))
+        self.folders = FolderList(ctx.cfg['roots'], 'Добавьте папки с фотографиями')
+        self.folders.changed.connect(lambda: ctx.save(roots=self.folders.folders()))
+        lay.addWidget(self.folders)
+        self.video = QCheckBox('Видео MOV, MP4 и M4V, в том числе половинки Live Photos')
+        self.video.setChecked(ctx.cfg['include_video'])
+        self.cache = QCheckBox('Не перечитывать файлы, которые не менялись с прошлого поиска')
+        self.cache.setChecked(ctx.cfg['incremental'])
+        self.prefilter = QCheckBox('Сначала сравнивать начало и конец файла: быстрее на больших RAW')
+        self.prefilter.setChecked(ctx.cfg['prefilter'])
+        for cb in (self.video, self.cache, self.prefilter):
+            lay.addWidget(cb)
+        self.start = button('Найти дубликаты', self.run, 'Primary')
+        lay.addWidget(hrow(self.start, None))
+        self.root.addWidget(box)
+        self.busy_widgets += [self.start, self.folders, self.video, self.cache, self.prefilter]
+
+        box, lay = panel()
+        lay.addWidget(label('Результат', 'H2'))
+        self.summary = label('Поиск ещё не выполнялся.', 'Lead', wrap=True)
+        self.metrics = label('', 'Muted', wrap=True)
+        lay.addWidget(self.summary)
+        lay.addWidget(self.metrics)
+        self.open_btn = button('Открыть дубликаты', lambda: nav('groups'), 'Link')
+        self.history = QComboBox()
+        self.history.setMinimumWidth(300)
+        self.history.activated.connect(self._pick_history)
+        lay.addWidget(hrow(self.open_btn, None, label('Предыдущие поиски', 'Muted'), self.history))
+        self.root.addWidget(box)
+
+        self.errors_title = label('Ошибки и пропуски', 'H2')
+        self.errors = QTableWidget(0, 3)
+        self.errors.setHorizontalHeaderLabels(['Этап', 'Файл или папка', 'Причина'])
+        self.errors.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.errors.verticalHeader().hide()
+        self.errors.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.root.addWidget(self.errors_title)
+        self.root.addWidget(self.errors, 1)
+        ctx.scan_changed.connect(self.refresh)
+        ctx.data_changed.connect(self.refresh)
+        self.refresh()
+
+    def run(self):
+        roots = self.folders.folders()
+        if not roots:
+            error(self, 'Добавьте хотя бы одну папку.')
+            return
+        cfg = self.ctx.cfg
+        self.ctx.save(roots=roots, include_video=self.video.isChecked(), incremental=self.cache.isChecked(),
+                      prefilter=self.prefilter.isChecked())
+        video, inc, pre = self.video.isChecked(), self.cache.isChecked(), self.prefilter.isChecked()
+        db = self.ctx.db
+
+        def job(cancel, progress):
+            return scan(db, roots, video, cancel, progress, incremental=inc, threads=cfg['threads'],
+                        prefilter=pre, keep_scans=cfg['keep_scans'])
+
+        def failed(e):
+            self._reload_latest()
+            if e is not None:
+                error(self, str(e))
+        self.ctx.run('Поиск дубликатов', job, self.ctx.set_scan, failed)
+
+    def _reload_latest(self):
+        with self.ctx.db_connect() as con:
+            row = con.execute('SELECT id FROM scans ORDER BY id DESC LIMIT 1').fetchone()
+        self.ctx.set_scan(row[0] if row else None)
+
+    def _pick_history(self, i):
+        sid = self.history.itemData(i)
+        if sid and sid != self.ctx.sid:
+            self.ctx.set_scan(sid)
+
+    def refresh(self):
+        names = {'complete': 'завершён', 'running': 'не завершён', 'cancelled': 'остановлен', 'failed': 'ошибка'}
+        with self.ctx.db_connect() as con:
+            history = queries.history(con)
+            self.history.clear()
+            for r in history:
+                self.history.addItem(f"{r['started'][:16].replace('T', ' ')}  {names.get(r['status'], r['status'])}", r['id'])
+            sid = self.ctx.sid
+            if sid is None or not history:
+                self.summary.setText('Поиск ещё не выполнялся. Добавьте папки и нажмите «Найти дубликаты».')
+                self.metrics.setText('')
+                self.open_btn.hide()
+                self.errors.setRowCount(0)
+                self.errors_title.hide()
+                self.errors.hide()
+                return
+            self.history.setCurrentIndex(max(0, self.history.findData(sid)))
+            s = queries.summary(con, sid)
+            status = queries.scan_status(con, sid)
+            m = queries.metrics(con, sid)
+            errors = list(queries.errors(con, sid))
+            latest = history[0]['id'] == sid
+        if s['groups']:
+            text = (f"{count(s['groups'], 'группа', 'группы', 'групп')} одинаковых файлов: "
+                    f"{count(s['copies'], 'лишняя копия', 'лишние копии', 'лишних копий')}, {human(s['extra'])}. "
+                    f"Всего просмотрено {count(s['files'], 'файл', 'файла', 'файлов')}.")
+        else:
+            text = f"Одинаковых файлов нет. Просмотрено {count(s['files'], 'файл', 'файла', 'файлов')}."
+        if status != 'complete':
+            text += ' Поиск не завершён, результат неполный.'
+        if not latest:
+            text += ' Это один из прошлых поисков: убирать файлы можно только из последнего.'
+        self.summary.setText(text)
+        if m:
+            self.metrics.setText(
+                f"Прочитано полностью: {m['hash_reads']:,}, взято из кеша: {m['hash_hits']:,}"
+                f" (в том числе переименованных: {m['identity_hits']:,}). "
+                f"Отсеяно по началу и концу: {m['partial_reads'] + m['partial_hits']:,}. "
+                f"Побайтовых сверок: {m['compare_reads']:,}, из кеша: {m['compare_hits']:,}.".replace(',', ' '))
+        self.open_btn.setVisible(bool(s['groups']))
+        self.errors.setRowCount(len(errors))
+        stages = {'index': 'Обход', 'hash': 'Чтение', 'compare': 'Сверка', 'recheck': 'Проверка', 'scan': 'Поиск'}
+        for i, r in enumerate(errors):
+            for j, v in enumerate((stages.get(r['stage'], r['stage']), r['path'], r['message'])):
+                self.errors.setItem(i, j, QTableWidgetItem(v))
+        self.errors_title.setText(f'Ошибки и пропуски: {len(errors)}')
+        self.errors_title.setVisible(bool(errors))
+        self.errors.setVisible(bool(errors))
+
+
+# --- groups --------------------------------------------------------------------------------
+
+class GroupsModel(QAbstractTableModel):
+    HEAD = ('Копий', 'Лишнее', 'Файл')
+    PAGE = 300
+
+    def __init__(self, ctx):
+        super().__init__()
+        self.ctx = ctx
+        self.rows, self.more, self.sid, self.pattern = [], False, None, None
+
+    def reset(self, sid, pattern=None):
+        self.beginResetModel()
+        self.rows, self.sid, self.pattern, self.more = [], sid, pattern or None, sid is not None
+        self.endResetModel()
+        if self.more:
+            self.fetchMore(QModelIndex())
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 3
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+            return self.HEAD[section]
+        return None
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        r = self.rows[index.row()]
+        if role == Qt.ItemDataRole.DisplayRole:
+            return (r['copies'], human(r['size'] * (r['copies'] - 1)), os.path.basename(r['reference'] or ''))[index.column()]
+        if role == Qt.ItemDataRole.ToolTipRole:
+            return r['reference']
+        if role == Qt.ItemDataRole.TextAlignmentRole and index.column() < 2:
+            return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        return None
+
+    def canFetchMore(self, parent=QModelIndex()):
+        return not parent.isValid() and self.more
+
+    def fetchMore(self, parent=QModelIndex()):
+        with self.ctx.db_connect() as con:
+            new = [dict(r) for r in queries.group_rows(con, self.sid, self.PAGE, len(self.rows), self.pattern)]
+        self.more = len(new) == self.PAGE
+        if new:
+            self.beginInsertRows(QModelIndex(), len(self.rows), len(self.rows) + len(new) - 1)
+            self.rows.extend(new)
+            self.endInsertRows()
+
+    def row_of(self, gid):
+        return next((i for i, r in enumerate(self.rows) if r['id'] == gid), -1)
+
+    def set_reference(self, gid, path):
+        i = self.row_of(gid)
+        if i >= 0:
+            self.rows[i]['reference'] = path
+            self.dataChanged.emit(self.index(i, 2), self.index(i, 2))
+
+
+class GroupsPage(Page):
+    key, nav_title = 'groups', 'Дубликаты'
+
+    def __init__(self, ctx, loader, nav):
+        super().__init__(ctx, loader, nav)
+        self.header('Дубликаты', 'Зелёная рамка — файл, который останется. Нажмите на копию, чтобы отметить её, '
+                                 'правой кнопкой можно выбрать другой оставляемый файл.')
+        self.banner = label('', 'Banner', wrap=True)
+        self.banner.hide()
+        self.root.addWidget(self.banner)
+        split = QSplitter(Qt.Orientation.Horizontal)
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(8)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('Найти по части пути')
+        self.search.setClearButtonEnabled(True)
+        self._search_timer = QTimer(self, singleShot=True, interval=300)
+        self._search_timer.timeout.connect(self.reload)
+        self.search.textChanged.connect(self._search_timer.start)
+        ll.addWidget(self.search)
+        self.model = GroupsModel(ctx)
+        self.table = QTableView()
+        self.table.setModel(self.model)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.verticalHeader().hide()
+        self.table.setShowGrid(False)
+        h = self.table.horizontalHeader()
+        h.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        h.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        h.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.selectionModel().currentRowChanged.connect(lambda cur, prev: self.show_group())
+        ll.addWidget(self.table, 1)
+        split.addWidget(left)
+
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(16, 0, 0, 0)
+        rl.setSpacing(10)
+        self.group_title = label('', 'H2')
+        self.group_meta = label('', 'Muted', wrap=True)
+        rl.addWidget(self.group_title)
+        rl.addWidget(self.group_meta)
+        self.table_view = LightTable('Выберите группу слева.')
+        rl.addWidget(self.table_view, 1)
+        self.action = action_combo(ctx)
+        self.remove_marked = button('Убрать отмеченные', lambda: self.remove(False), 'Danger')
+        self.remove_all = button('Убрать все копии', lambda: self.remove(True))
+        self.marked_label = label('', 'Muted')
+        rl.addWidget(hrow(self.marked_label, None, self.action, self.remove_all, self.remove_marked))
+        split.addWidget(right)
+        split.setStretchFactor(0, 2)
+        split.setStretchFactor(1, 5)
+        split.setSizes([360, 900])
+        self.root.addWidget(split, 1)
+        self.busy_widgets += [self.remove_marked, self.remove_all]
+        self.delete_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Delete), self)
+        self.delete_shortcut.activated.connect(lambda: self.remove(False))
+        self.cards, self.gid, self.can_delete = [], None, False
+        ctx.scan_changed.connect(self.reload)
+        ctx.data_changed.connect(self.reload)
+        self.reload()
+
+    def reload(self):
+        keep_gid = self.gid
+        with self.ctx.db_connect() as con:
+            self.can_delete = self.ctx.sid is not None and actions.can_delete(con, self.ctx.sid)
+            if self.ctx.sid is not None and not self.can_delete:
+                try:
+                    actions.require_latest(con, self.ctx.sid)
+                except ValueError as e:
+                    self.banner.setText(str(e))
+        self.banner.setVisible(self.ctx.sid is not None and not self.can_delete)
+        self.model.reset(self.ctx.sid, self.search.text().strip())
+        row = self.model.row_of(keep_gid) if keep_gid is not None else -1
+        if self.model.rowCount():
+            self.table.setCurrentIndex(self.model.index(row if row >= 0 else 0, 0))
+        else:
+            self.gid = None
+            self.cards = []
+            self.table_view.set_cards([])
+            self.group_title.setText('Дубликатов нет' if self.ctx.sid else 'Поиск ещё не выполнялся')
+            self.group_meta.setText('')
+            self._update_buttons()
+
+    def show_group(self):
+        idx = self.table.currentIndex()
+        if not idx.isValid():
+            return
+        r = self.model.rows[idx.row()]
+        self.gid = r['id']
+        with self.ctx.db_connect() as con:
+            members = [dict(m) for m in queries.members(con, self.gid) if m['status'] == 'duplicate']
+        self.loader.new_generation()
+        self.cards = []
+        for m in members:
+            card = PhotoCard(m, self.loader, meta=f"{human(m['size'])}, изменён {date_of(m['mtime_ns'])}",
+                             removable=self.can_delete)
+            card.set_role('keep' if m['is_reference'] else 'copy')
+            card.toggled.connect(lambda c: self._update_buttons())
+            card.keep_requested.connect(self.make_keeper)
+            self.cards.append(card)
+        self.table_view.set_cards(self.cards)
+        self.group_title.setText(f"{count(len(members), 'одинаковый файл', 'одинаковых файла', 'одинаковых файлов')} "
+                                 f"по {human(r['size'])}")
+        self.group_meta.setText(f"BLAKE3 {r['blake3'][:16]}…  Совпадение подтверждено побайтово.")
+        self._update_buttons()
+
+    def _update_buttons(self):
+        marked = [c for c in self.cards if c.role == 'remove']
+        copies = [c for c in self.cards if c.role != 'keep']
+        ok = self.can_delete and not self.ctx.busy
+        self.remove_marked.setEnabled(ok and bool(marked))
+        self.remove_all.setEnabled(ok and bool(copies))
+        self.marked_label.setText(f'Отмечено: {len(marked)}' if marked else '')
+
+    def busy_changed(self, busy):
+        self._update_buttons()
+
+    def make_keeper(self, card):
+        try:
+            actions.set_reference(self.ctx.db, self.ctx.sid, self.gid, card.data['id'])
+        except Exception as e:
+            error(self, str(e))
+            return
+        self.model.set_reference(self.gid, card.path)
+        self.show_group()
+
+    def remove(self, all_copies):
+        if not self.cards or not self.can_delete or self.ctx.busy:
+            return
+        keeper = next((c for c in self.cards if c.role == 'keep'), None)
+        targets = [c for c in self.cards if c.role != 'keep' and (all_copies or c.role == 'remove')]
+        if keeper is None or not targets:
+            return
+        action = self.action.currentData()
+        size = sum(c.data['size'] for c in targets)
+        if not ask(self, 'Подтвердите', f"{actions.ACTIONS[action]}: {count(len(targets), 'копия', 'копии', 'копий')}, "
+                                        f"{human(size)}.\n\nОстанется:\n{keeper.path}\n\nПеред операцией каждая копия "
+                                        "будет заново сверена с оставляемым файлом.", actions.ACTIONS[action], True):
+            return
+        ctx, sid, gid = self.ctx, self.ctx.sid, self.gid
+        ids, keeper_id, cfg = [c.data['id'] for c in targets], keeper.data['id'], ctx.cfg
+
+        def job(cancel, progress):
+            return actions.trash_duplicates(ctx.db, sid, gid, ids, expected_keeper=keeper_id, cancel=cancel,
+                                            progress=progress, action=action, quarantine_dir=cfg['quarantine_dir'],
+                                            companions=cfg['companions'])
+
+        def done(r):
+            ctx.data_changed.emit()
+            info(self, 'Готово', result_text(r, action))
+        ctx.run('Обработка копий', job, done, lambda e: (ctx.data_changed.emit(), e and error(self, str(e))))

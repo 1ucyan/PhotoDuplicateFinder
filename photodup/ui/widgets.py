@@ -1,0 +1,532 @@
+"""Shared widgets and plumbing: background tasks, thumbnails, photo cards, folder lists."""
+import os
+import subprocess
+import sys
+import threading
+import traceback
+from collections import OrderedDict
+from datetime import datetime
+
+from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QAction, QFontMetrics, QImage, QPixmap
+from PySide6.QtWidgets import (QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QMenu,
+                               QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
+                               QWidget)
+
+from .. import db as dbmod, settings
+from ..fsutil import Cancelled
+from ..imaging import make_thumbnail
+
+
+# --- formatting -------------------------------------------------------------------------------
+
+def human(n):
+    n = float(n or 0)
+    for unit in ('Б', 'КБ', 'МБ', 'ГБ'):
+        if n < 1024:
+            return f'{int(n)} Б' if unit == 'Б' else f'{n:.1f} {unit}'.replace('.', ',')
+        n /= 1024
+    return f'{n:.1f} ТБ'.replace('.', ',')
+
+
+def count(n, one, few, many):
+    n = int(n)
+    if n % 10 == 1 and n % 100 != 11:
+        word = one
+    elif 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        word = few
+    else:
+        word = many
+    return f'{n:,}'.replace(',', ' ') + ' ' + word
+
+
+def date_of(ns):
+    return datetime.fromtimestamp(ns / 1e9).strftime('%d.%m.%Y %H:%M') if ns else ''
+
+
+def reveal(path):
+    if sys.platform == 'win32':
+        subprocess.Popen(['explorer.exe', '/select,', os.path.normpath(path)])
+    elif sys.platform == 'darwin':
+        subprocess.Popen(['open', '-R', path])
+    else:
+        subprocess.Popen(['xdg-open', os.path.dirname(path)])
+
+
+def open_file(path):
+    if sys.platform == 'win32':
+        os.startfile(path)  # noqa: S606 - user-requested open
+    else:
+        subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', path])
+
+
+def label(text='', name=None, wrap=False):
+    w = QLabel(text)
+    if name:
+        w.setObjectName(name)
+    w.setWordWrap(wrap)
+    return w
+
+
+def button(text, slot=None, name=None, tip=None):
+    b = QPushButton(text)
+    if name:
+        b.setObjectName(name)
+    if slot:
+        b.clicked.connect(slot)
+    if tip:
+        b.setToolTip(tip)
+    b.setCursor(Qt.CursorShape.PointingHandCursor)
+    return b
+
+
+def panel(layout_cls=QVBoxLayout, margins=16, spacing=10):
+    frame = QFrame()
+    frame.setObjectName('Panel')
+    lay = layout_cls(frame)
+    lay.setContentsMargins(margins, margins, margins, margins)
+    lay.setSpacing(spacing)
+    return frame, lay
+
+
+def hrow(*widgets, spacing=8, stretch_at=None):
+    w = QWidget()
+    lay = QHBoxLayout(w)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(spacing)
+    for i, x in enumerate(widgets):
+        if x is None:
+            lay.addStretch(1)
+        else:
+            lay.addWidget(x, 1 if i == stretch_at else 0)
+    return w
+
+
+def set_role(widget, role):
+    widget.setProperty('role', role)
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+    for child in widget.findChildren(QWidget):
+        child.style().unpolish(child)
+        child.style().polish(child)
+
+
+def ask(parent, title, text, yes='Продолжить', danger=False):
+    box = QMessageBox(parent)
+    box.setWindowTitle(title)
+    box.setText(text)
+    box.setIcon(QMessageBox.Icon.Warning if danger else QMessageBox.Icon.Question)
+    ok = box.addButton(yes, QMessageBox.ButtonRole.AcceptRole)
+    cancel = box.addButton('Отмена', QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(cancel)
+    box.exec()
+    return box.clickedButton() is ok
+
+
+def info(parent, title, text):
+    QMessageBox.information(parent, title, text)
+
+
+def error(parent, text):
+    QMessageBox.warning(parent, 'Не получилось', text)
+
+
+# --- application context and background tasks ----------------------------------------------
+
+class _Bridge(QObject):
+    progress = Signal(str, int, int, str)
+    finished = Signal(object, object, object)   # outcome, value, callbacks
+
+
+class Context(QObject):
+    """State shared by all pages: database, settings, current scan, the one running task."""
+    scan_changed = Signal()
+    settings_changed = Signal()
+    busy_changed = Signal(bool)
+    progress = Signal(str, int, int, str)
+    data_changed = Signal()          # files were moved: pages reload what they show
+
+    def __init__(self, db):
+        super().__init__()
+        self.db = db
+        self.cancel = threading.Event()
+        self.busy = False
+        self.task_title = ''
+        self._bridge = _Bridge()
+        self._bridge.progress.connect(self.progress)
+        self._bridge.finished.connect(self._finished)
+        with dbmod.connect(db) as con:
+            self.cfg = settings.load(con)
+            from ..queries import latest_complete
+            row = con.execute('SELECT id FROM scans ORDER BY id DESC LIMIT 1').fetchone()
+            self.sid = row[0] if row else latest_complete(con)
+
+    def db_connect(self):
+        return dbmod.connect(self.db)
+
+    def save(self, **changes):
+        self.cfg.update(changes)
+        with self.db_connect() as con:
+            settings.save(con, **changes)
+        self.settings_changed.emit()
+
+    def set_scan(self, sid):
+        self.sid = sid
+        self.scan_changed.emit()
+
+    def run(self, title, func, on_done=None, on_error=None):
+        """Run func(cancel_event, progress) in a worker thread; callbacks run on the UI thread."""
+        if self.busy:
+            return False
+        self.busy, self.task_title = True, title
+        self.cancel.clear()
+        self.busy_changed.emit(True)
+        bridge = self._bridge
+        last = [0.0]
+
+        def progress(stage, i, n, path):
+            import time
+            t = time.monotonic()
+            if t - last[0] > 0.08 or i in (0, n):
+                last[0] = t
+                bridge.progress.emit(stage, int(i), int(n), str(path))
+
+        def worker():
+            try:
+                value = func(self.cancel, progress)
+                bridge.finished.emit('ok', value, (on_done, on_error))
+            except Cancelled:
+                bridge.finished.emit('cancelled', None, (on_done, on_error))
+            except Exception as e:  # shown to the user, details in the crash log
+                traceback.print_exc()
+                bridge.finished.emit('error', e, (on_done, on_error))
+        threading.Thread(target=worker, daemon=True, name=title).start()
+        return True
+
+    def _finished(self, outcome, value, callbacks):
+        on_done, on_error = callbacks
+        self.busy = False
+        self.busy_changed.emit(False)
+        if outcome == 'ok' and on_done:
+            on_done(value)
+        elif outcome == 'error':
+            if on_error:
+                on_error(value)
+            else:
+                error(None, str(value))
+        elif outcome == 'cancelled' and on_error:
+            on_error(None)
+
+
+class TaskBar(QFrame):
+    def __init__(self, ctx):
+        super().__init__()
+        self.setObjectName('TaskBar')
+        self.ctx = ctx
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(20, 10, 20, 10)
+        lay.setSpacing(14)
+        self.title = label('', 'H2')
+        self.detail = label('', 'Muted')
+        self.detail.setMinimumWidth(100)
+        self.detail.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setFixedWidth(220)
+        self.stop = button('Остановить', self._stop)
+        lay.addWidget(self.title)
+        lay.addWidget(self.bar)
+        lay.addWidget(self.detail, 1)
+        lay.addWidget(self.stop)
+        self.hide()
+        ctx.busy_changed.connect(self._busy)
+        ctx.progress.connect(self._progress)
+
+    def _busy(self, busy):
+        self.setVisible(busy)
+        self.title.setText(self.ctx.task_title)
+        self.stop.setEnabled(True)
+        self.stop.setText('Остановить')
+        self.bar.setRange(0, 0)
+        self.detail.setText('')
+
+    def _stop(self):
+        self.ctx.cancel.set()
+        self.stop.setEnabled(False)
+        self.stop.setText('Останавливаю…')
+
+    def _progress(self, stage, i, n, path):
+        if n:
+            self.bar.setRange(0, n)
+            self.bar.setValue(i)
+            text = f'{stage}: {i:,} из {n:,}'.replace(',', ' ')
+        else:
+            self.bar.setRange(0, 0)
+            text = f'{stage}: {i:,}'.replace(',', ' ')
+        tail = os.path.basename(path) if path and os.sep in path else path
+        fm = QFontMetrics(self.detail.font())
+        self.detail.setText(fm.elidedText(f'{text}   {tail}', Qt.TextElideMode.ElideMiddle, max(100, self.detail.width())))
+
+
+# --- thumbnails ------------------------------------------------------------------------------
+
+class _ThumbJob(QRunnable):
+    def __init__(self, loader, path, size, generation):
+        super().__init__()
+        self.loader, self.path, self.size, self.generation = loader, path, size, generation
+
+    def run(self):
+        if self.generation != self.loader.generation:
+            return  # the page moved on; skip stale work
+        try:
+            pil = make_thumbnail(self.path, (self.size, self.size))
+            data = pil.tobytes('raw', 'RGB')
+            img = QImage(data, pil.width, pil.height, 3 * pil.width, QImage.Format.Format_RGB888).copy()
+        except Exception:
+            img = QImage()
+        self.loader.ready.emit(self.path, self.size, img)
+
+
+class ThumbLoader(QObject):
+    """Decodes thumbnails on a small thread pool; keeps the last few hundred in memory."""
+    ready = Signal(str, int, QImage)
+
+    def __init__(self, limit=300):
+        super().__init__()
+        self.pool = QThreadPool()
+        self.pool.setMaxThreadCount(max(2, min(4, (os.cpu_count() or 2))))
+        self.cache = OrderedDict()
+        self.limit = limit
+        self.generation = 0
+        self.ready.connect(self._store)
+
+    def new_generation(self):
+        self.generation += 1
+        self.pool.clear()
+
+    def request(self, path, size):
+        key = (path, size)
+        if key in self.cache:
+            self.cache.move_to_end(key)
+            self.ready.emit(path, size, self.cache[key])
+            return
+        self.pool.start(_ThumbJob(self, path, size, self.generation))
+
+    def _store(self, path, size, img):
+        self.cache[(path, size)] = img
+        while len(self.cache) > self.limit:
+            self.cache.popitem(last=False)
+
+
+# --- photo cards on a light table ------------------------------------------------------------
+
+class PhotoCard(QFrame):
+    """A photo with its name, folder and facts. role: 'keep', 'remove' or 'copy'."""
+    toggled = Signal(object)
+    keep_requested = Signal(object)
+
+    THUMB = 196
+
+    def __init__(self, data, loader, *, meta='', removable=True):
+        super().__init__()
+        self.setObjectName('Card')
+        self.data, self.loader, self.removable = data, loader, removable
+        self.path = data['path']
+        self.role = 'copy'
+        self.setFixedWidth(self.THUMB + 24)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(4)
+        self.image = QLabel()
+        self.image.setFixedSize(self.THUMB, int(self.THUMB * 0.75))
+        self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image.setObjectName('CardMeta')
+        self.image.setText('…')
+        lay.addWidget(self.image)
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        self.name = label('', 'CardName')
+        self.badge = label('', 'KeepBadge')
+        self.badge.hide()
+        top.addWidget(self.name, 1)
+        top.addWidget(self.badge)
+        lay.addLayout(top)
+        self.folder = label('', 'CardMeta')
+        self.meta = label(meta, 'CardMeta')
+        self.meta.setWordWrap(True)
+        lay.addWidget(self.folder)
+        lay.addWidget(self.meta)
+        fm = QFontMetrics(self.font())
+        self.name.setText(fm.elidedText(os.path.basename(self.path), Qt.TextElideMode.ElideMiddle, self.THUMB - 70))
+        self.folder.setText(fm.elidedText(os.path.dirname(self.path), Qt.TextElideMode.ElideLeft, self.THUMB))
+        self.setToolTip(self.path)
+        loader.ready.connect(self._thumb)
+        loader.request(self.path, self.THUMB)
+
+    def _thumb(self, path, size, img):
+        if path != self.path or size != self.THUMB:
+            return
+        try:
+            if img.isNull():
+                self.image.setText('Нет миниатюры')
+                return
+            pix = QPixmap.fromImage(img).scaled(self.image.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                                                Qt.TransformationMode.SmoothTransformation)
+            self.image.setPixmap(pix)
+        except RuntimeError:
+            pass  # the card was deleted while the thumbnail was decoding
+
+    def set_role(self, role):
+        self.role = role
+        self.badge.setVisible(role in ('keep', 'remove'))
+        self.badge.setText('Останется' if role == 'keep' else 'Убрать')
+        self.badge.setObjectName('KeepBadge' if role == 'keep' else 'RemoveBadge')
+        set_role(self, role)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.removable and self.role != 'keep':
+            self.set_role('copy' if self.role == 'remove' else 'remove')
+            self.toggled.emit(self)
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        open_file(self.path)
+
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+        if self.role != 'keep':
+            keep = QAction('Оставить этот файл', menu)
+            keep.triggered.connect(lambda: self.keep_requested.emit(self))
+            menu.addAction(keep)
+        show = QAction('Показать в папке', menu)
+        show.triggered.connect(lambda: reveal(self.path))
+        menu.addAction(show)
+        open_ = QAction('Открыть', menu)
+        open_.triggered.connect(lambda: open_file(self.path))
+        menu.addAction(open_)
+        menu.exec(event.globalPos())
+
+
+class LightTable(QFrame):
+    """Scrollable grid of cards that reflows with the window width."""
+
+    def __init__(self, empty_text=''):
+        super().__init__()
+        self.setObjectName('LightTable')
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.viewport().setAutoFillBackground(False)
+        self.host = QWidget()
+        self.host.setObjectName('GridHost')
+        self.grid = QGridLayout(self.host)
+        self.grid.setContentsMargins(16, 16, 16, 16)
+        self.grid.setSpacing(14)
+        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.scroll.setWidget(self.host)
+        outer.addWidget(self.scroll)
+        self.empty = label(empty_text, 'Hint', wrap=True)
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cards = []
+        self._columns = 0
+        self.set_cards([])
+
+    def set_cards(self, cards):
+        for c in self.cards:
+            c.setParent(None)
+            c.deleteLater()
+        self.empty.setParent(None)
+        self.cards = list(cards)
+        self._columns = 0
+        if not self.cards:
+            self.grid.addWidget(self.empty, 0, 0)
+        self._reflow()
+
+    def _reflow(self):
+        if not self.cards:
+            return
+        width = self.scroll.viewport().width() - 32
+        columns = max(1, (width + 14) // (PhotoCard.THUMB + 24 + 14))
+        if columns == self._columns:
+            return
+        self._columns = columns
+        for i, card in enumerate(self.cards):
+            self.grid.addWidget(card, i // columns, i % columns)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self._reflow)
+
+
+class FolderList(QWidget):
+    """List of folders with add/remove buttons."""
+    changed = Signal()
+
+    def __init__(self, folders=(), empty_hint='Папок пока нет', height=110):
+        super().__init__()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        self.list = QListWidget()
+        self.list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self.list.setFixedHeight(height)
+        self.list.setToolTip(empty_hint)
+        lay.addWidget(self.list)
+        self.add_btn = button('Добавить папку', self.add)
+        self.remove_btn = button('Убрать из списка', self.remove)
+        lay.addWidget(hrow(self.add_btn, self.remove_btn, None))
+        self.set_folders(folders)
+
+    def folders(self):
+        return [self.list.item(i).text() for i in range(self.list.count())]
+
+    def set_folders(self, folders):
+        self.list.clear()
+        for f in folders:
+            self.list.addItem(os.path.normpath(f))
+
+    def add(self):
+        path = QFileDialog.getExistingDirectory(self, 'Выберите папку')
+        if path and os.path.normpath(path) not in self.folders():
+            self.list.addItem(os.path.normpath(path))
+            self.changed.emit()
+
+    def remove(self):
+        for item in self.list.selectedItems():
+            self.list.takeItem(self.list.row(item))
+        self.changed.emit()
+
+
+class PathPicker(QWidget):
+    changed = Signal(str)
+
+    def __init__(self, placeholder, dialog_title):
+        super().__init__()
+        from PySide6.QtWidgets import QLineEdit
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        self.edit = QLineEdit()
+        self.edit.setPlaceholderText(placeholder)
+        self.edit.textChanged.connect(self.changed)
+        self.title = dialog_title
+        lay.addWidget(self.edit, 1)
+        lay.addWidget(button('Выбрать…', self._pick))
+
+    def _pick(self):
+        path = QFileDialog.getExistingDirectory(self, self.title, self.edit.text())
+        if path:
+            self.edit.setText(os.path.normpath(path))
+
+    def text(self):
+        return self.edit.text().strip()
+
+    def set_text(self, text):
+        self.edit.setText(text)
+
+
+def size_hint_card():
+    return QSize(PhotoCard.THUMB + 24, PhotoCard.THUMB)

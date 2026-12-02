@@ -1,0 +1,429 @@
+"""Pages: similar photos, import check, operations journal, settings."""
+import os
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QHeaderView, QListWidget,
+                               QListWidgetItem, QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
+                               QVBoxLayout, QWidget)
+
+from .. import actions, queries
+from ..db import connect, exclusive_operation, prune_history, vacuum
+from ..fsutil import QUARANTINE_NAME
+from ..importcheck import copy_missing, import_check
+from ..similar import find_similar
+from . import theme
+from .pages_main import Page, action_combo, result_text
+from .widgets import (FolderList, LightTable, PathPicker, PhotoCard, ask, button, count, date_of, error, hrow, human,
+                      info, label, panel, reveal)
+
+
+def _table(headers, stretch=()):
+    t = QTableWidget(0, len(headers))
+    t.setHorizontalHeaderLabels(headers)
+    t.verticalHeader().hide()
+    t.setShowGrid(False)
+    t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    for c in stretch:
+        t.horizontalHeader().setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
+    return t
+
+
+def _fill(table, rows):
+    table.setRowCount(len(rows))
+    for i, values in enumerate(rows):
+        for j, v in enumerate(values):
+            table.setItem(i, j, QTableWidgetItem('' if v is None else str(v)))
+
+
+# --- similar photos ----------------------------------------------------------------------------
+
+SIMILARITY_WORDS = {0: 'почти одинаковые', 4: 'очень похожие', 8: 'похожие', 12: 'отдалённо похожие'}
+
+
+class SimilarPage(Page):
+    key, nav_title = 'similar', 'Похожие'
+
+    def __init__(self, ctx, loader, nav):
+        super().__init__(ctx, loader, nav)
+        self.header('Похожие снимки', 'Серии кадров, уменьшенные и пересохранённые копии, файлы с изменёнными '
+                                      'метаданными. Эти файлы различаются, поэтому решение по каждому за вами.')
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(0, 12)
+        self.slider.setValue(ctx.cfg['similar_threshold'])
+        self.slider.setFixedWidth(220)
+        self.slider_text = label('', 'Muted')
+        self.slider.valueChanged.connect(self._slider)
+        self._slider(self.slider.value())
+        self.find_btn = button('Найти похожие', self.find, 'Primary')
+        self.root.addWidget(hrow(label('Насколько похожи'), self.slider, self.slider_text, None, self.find_btn))
+        split = QSplitter(Qt.Orientation.Horizontal)
+        self.list = QListWidget()
+        self.list.currentRowChanged.connect(self.show_cluster)
+        split.addWidget(self.list)
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(16, 0, 0, 0)
+        rl.setSpacing(10)
+        self.cluster_title = label('', 'H2')
+        rl.addWidget(self.cluster_title)
+        self.light = LightTable('Нажмите «Найти похожие». Первый анализ читает каждое фото и может занять время; '
+                                'потом результаты берутся из кеша.')
+        rl.addWidget(self.light, 1)
+        self.action = action_combo(ctx, allow_hardlink=False)
+        self.remove_btn = button('Убрать отмеченные', self.remove, 'Danger')
+        self.marked = label('', 'Muted')
+        rl.addWidget(hrow(self.marked, None, self.action, self.remove_btn))
+        split.addWidget(right)
+        split.setSizes([300, 900])
+        self.root.addWidget(split, 1)
+        self.busy_widgets += [self.find_btn]
+        self.clusters, self.cards = [], []
+        self._update()
+
+    def _slider(self, v):
+        word = next((w for k, w in sorted(SIMILARITY_WORDS.items(), reverse=True) if v >= k), SIMILARITY_WORDS[0])
+        self.slider_text.setText(word)
+
+    def find(self):
+        if self.ctx.sid is None:
+            error(self, 'Сначала выполните поиск дубликатов: похожие ищутся среди найденных файлов.')
+            return
+        self.ctx.save(similar_threshold=self.slider.value())
+        sid, db, threshold = self.ctx.sid, self.ctx.db, self.slider.value()
+        self.ctx.run('Ищу похожие снимки', lambda c, p: find_similar(db, sid, threshold=threshold, cancel=c, progress=p),
+                     self.show_clusters)
+
+    def show_clusters(self, clusters):
+        self.clusters = clusters
+        self.list.clear()
+        for c in clusters:
+            item = QListWidgetItem(f"{c.title}\n{count(len(c.members), 'фото', 'фото', 'фото')}, "
+                                   f"{os.path.basename(c.members[0]['path'])}")
+            self.list.addItem(item)
+        if clusters:
+            self.list.setCurrentRow(0)
+        else:
+            self.light.set_cards([])
+            self.cluster_title.setText('Похожих снимков не найдено')
+
+    def show_cluster(self, row):
+        if row < 0 or row >= len(self.clusters):
+            return
+        c = self.clusters[row]
+        self.loader.new_generation()
+        best = max(c.members, key=lambda m: ((m['width'] or 0) * (m['height'] or 0), m['size']))
+        self.cards = []
+        for m in c.members:
+            size = f"{m['width']}×{m['height']}, " if m['width'] else ''
+            when = (m['taken'] or '').replace(':', '.', 2) or date_of(m['mtime_ns'])
+            card = PhotoCard(m, self.loader, meta=f"{size}{human(m['size'])}\n{when}")
+            card.set_role('keep' if m is best else 'copy')
+            card.toggled.connect(lambda _: self._update())
+            card.keep_requested.connect(self._keep)
+            self.cards.append(card)
+        self.light.set_cards(self.cards)
+        self.cluster_title.setText(f"{c.title}: {count(len(c.members), 'фото', 'фото', 'фото')}. "
+                                   'Самое крупное отмечено как оставляемое.')
+        self._update()
+
+    def _keep(self, card):
+        for c in self.cards:
+            c.set_role('keep' if c is card else ('copy' if c.role == 'keep' else c.role))
+        self._update()
+
+    def _update(self):
+        marked = [c for c in self.cards if c.role == 'remove']
+        self.marked.setText(f'Отмечено: {len(marked)}' if marked else 'Нажмите на снимок, чтобы отметить его')
+        self.remove_btn.setEnabled(bool(marked) and not self.ctx.busy)
+
+    def busy_changed(self, busy):
+        self._update()
+
+    def remove(self):
+        keeper = next((c for c in self.cards if c.role == 'keep'), None)
+        marked = [c for c in self.cards if c.role == 'remove']
+        if not keeper or not marked:
+            return
+        action = self.action.currentData()
+        if not ask(self, 'Подтвердите', f"{actions.ACTIONS[action]}: {count(len(marked), 'снимок', 'снимка', 'снимков')}, "
+                                        f"{human(sum(c.data['size'] for c in marked))}.\n\nЭто не точные копии: "
+                                        f"проверьте, что вам не нужны именно эти версии.\n\nОстанется:\n{keeper.path}",
+                   actions.ACTIONS[action], True):
+            return
+        ctx, cfg = self.ctx, self.ctx.cfg
+        entries = [{k: c.data[k] for k in ('path', 'size', 'mtime_ns', 'ino')} for c in marked]
+        row = self.list.currentRow()
+
+        def job(cancel, progress):
+            return actions.remove_files(ctx.db, ctx.sid, entries, keeper.path, action=action,
+                                        quarantine_dir=cfg['quarantine_dir'], companions=cfg['companions'],
+                                        cancel=cancel, progress=progress)
+
+        def done(r):
+            gone = {e['path'] for e in entries}
+            cluster = self.clusters[row]
+            cluster.members = [m for m in cluster.members if not (m['path'] in gone and os.path.lexists(m['path']) is False)]
+            if len(cluster.members) < 2:
+                self.clusters.pop(row)
+                self.list.takeItem(row)
+            else:
+                self.show_cluster(row)
+            ctx.data_changed.emit()
+            info(self, 'Готово', result_text(r, action))
+        ctx.run('Убираю снимки', job, done)
+
+
+# --- import check ------------------------------------------------------------------------------
+
+class ImportPage(Page):
+    key, nav_title = 'import', 'Импорт'
+
+    def __init__(self, ctx, loader, nav):
+        super().__init__(ctx, loader, nav)
+        self.header('Проверка импорта', 'Что с карты памяти или телефона ещё не лежит в архиве. «Уже в архиве» '
+                                        'программа говорит только после побайтовой сверки.')
+        box, lay = panel()
+        lay.addWidget(label('Карта памяти или папка телефона', 'H2'))
+        self.source = PathPicker('Например, F:\\DCIM', 'Папка с новыми снимками')
+        lay.addWidget(self.source)
+        lay.addWidget(label('Архив', 'H2'))
+        self.archive = FolderList(ctx.cfg['roots'], height=80)
+        lay.addWidget(self.archive)
+        self.video = QCheckBox('Учитывать видео')
+        self.video.setChecked(True)
+        self.check_btn = button('Проверить', self.check, 'Primary')
+        lay.addWidget(hrow(self.video, None, self.check_btn))
+        self.root.addWidget(box)
+        self.summary = label('', 'Lead', wrap=True)
+        self.root.addWidget(self.summary)
+        self.table = _table(['Нет в архиве', 'Размер', 'Изменён'], stretch=(0,))
+        self.root.addWidget(self.table, 1)
+        self.dest = PathPicker('Куда скопировать', 'Папка в архиве для новых снимков')
+        self.layout_box = QComboBox()
+        self.layout_box.addItem('Сохранить папки как на карте', 'keep')
+        self.layout_box.addItem('Разложить по датам: год, месяц', 'date')
+        self.copy_btn = button('Скопировать недостающие', self.copy, 'Primary')
+        self.copy_btn.setEnabled(False)
+        self.root.addWidget(hrow(self.dest, self.layout_box, self.copy_btn, stretch_at=0))
+        self.busy_widgets += [self.check_btn]
+        self.result = None
+
+    def check(self):
+        src, archive = self.source.text(), self.archive.folders()
+        if not src or not archive:
+            error(self, 'Укажите карту или папку телефона и хотя бы одну папку архива.')
+            return
+        db, video, threads = self.ctx.db, self.video.isChecked(), self.ctx.cfg['threads'] or 1
+        self.ctx.run('Проверяю импорт', lambda c, p: import_check(db, src, archive, include_video=video, cancel=c,
+                                                                  progress=p, threads=threads), self.show)
+
+    def show(self, r):
+        self.result = r
+        self.summary.setText(f"Уже в архиве: {count(len(r.found), 'файл', 'файла', 'файлов')}. "
+                             f"Нет в архиве: {count(len(r.missing), 'файл', 'файла', 'файлов')}."
+                             + (f" Не удалось прочитать: {len(r.errors)}." if r.errors else '')
+                             + (' Карту можно очищать.' if not r.missing and not r.errors else ''))
+        _fill(self.table, [(m['path'], human(m['size']), date_of(m['mtime_ns'])) for m in r.missing])
+        self.copy_btn.setEnabled(bool(r.missing))
+
+    def copy(self):
+        if not self.result or not self.result.missing:
+            return
+        dest = self.dest.text()
+        if not dest:
+            error(self, 'Выберите папку, куда скопировать снимки.')
+            return
+        paths = [m['path'] for m in self.result.missing]
+        src, layout = self.source.text(), self.layout_box.currentData()
+
+        def done(res):
+            ok, failed = res
+            text = f"Скопировано и сверено: {count(len(ok), 'файл', 'файла', 'файлов')}."
+            if failed:
+                text += f'\nНе удалось: {len(failed)}.\n' + '\n'.join(f'{p}: {m}' for p, m in failed[:10])
+            info(self, 'Копирование', text)
+            self.check()
+        self.ctx.run('Копирую в архив', lambda c, p: copy_missing(paths, os.path.abspath(src), dest, layout=layout,
+                                                                  cancel=c, progress=p), done)
+
+
+# --- journal ------------------------------------------------------------------------------------
+
+STATUS = {'moved': 'Выполнено', 'failed': 'Пропущено', 'pending': 'Не подтверждено', 'restored': 'Возвращено'}
+
+
+class JournalPage(Page):
+    key, nav_title = 'journal', 'Журнал'
+
+    def __init__(self, ctx, loader, nav):
+        super().__init__(ctx, loader, nav)
+        self.header('Журнал', 'Каждая операция с файлами. Файлы из карантина и жёсткие ссылки можно вернуть '
+                              'как было; из корзины — средствами Windows.')
+        self.batches = _table(['Когда', 'Действие', 'Файлов', 'Выполнено', 'Возвращено', 'Пропущено'], stretch=(1,))
+        self.batches.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.batches.setMaximumHeight(240)
+        self.batches.itemSelectionChanged.connect(self.show_batch)
+        self.root.addWidget(self.batches)
+        self.undo_btn = button('Вернуть файлы этой операции', self.undo, 'Primary')
+        self.quarantine_btn = button('Открыть папку карантина', self.open_quarantine)
+        self.root.addWidget(hrow(self.quarantine_btn, None, self.undo_btn))
+        self.entries = _table(['Статус', 'Файл', 'Куда', 'Оставлен', 'Сообщение'], stretch=(1, 4))
+        self.root.addWidget(self.entries, 1)
+        self.busy_widgets += [self.undo_btn]
+        self.rows = []
+        ctx.data_changed.connect(self.refresh)
+
+    def activate(self):
+        self.refresh()
+
+    def refresh(self):
+        with self.ctx.db_connect() as con:
+            self.rows = [dict(r) for r in queries.batches(con)]
+            legacy = con.execute('SELECT COUNT(*) FROM deletion_log WHERE batch IS NULL').fetchone()[0]
+        if legacy:
+            self.rows.append({'batch': None, 'action': 'trash', 'started': 'до версии 3', 'files': legacy,
+                              'moved': None, 'restored': None, 'failed': None})
+        _fill(self.batches, [((r['started'] or '')[:16].replace('T', ' '), actions.ACTIONS.get(r['action'], r['action']),
+                              r['files'], r['moved'], r['restored'], r['failed']) for r in self.rows])
+        if self.rows:
+            self.batches.selectRow(0)
+        else:
+            self.entries.setRowCount(0)
+        self.show_batch()
+
+    def _current(self):
+        sel = self.batches.selectionModel().selectedRows()
+        return self.rows[sel[0].row()] if sel else None
+
+    def show_batch(self):
+        b = self._current()
+        self.undo_btn.setEnabled(bool(b and b['batch'] and b['action'] in ('quarantine', 'hardlink') and b['moved'])
+                                 and not self.ctx.busy)
+        if not b:
+            return
+        with self.ctx.db_connect() as con:
+            if b['batch']:
+                rows = con.execute('SELECT * FROM deletion_log WHERE batch=? ORDER BY id', (b['batch'],)).fetchall()
+            else:
+                rows = con.execute('SELECT * FROM deletion_log WHERE batch IS NULL ORDER BY id DESC LIMIT 5000').fetchall()
+        _fill(self.entries, [(STATUS.get(r['status'], r['status']), r['path'], r['dest'] or '', r['keep_path'],
+                              r['message'] or '') for r in rows])
+
+    def busy_changed(self, busy):
+        self.show_batch()
+
+    def undo(self):
+        b = self._current()
+        if not b or not ask(self, 'Вернуть файлы', f"Вернуть файлы операции от {b['started'][:16].replace('T', ' ')}?"
+                                                   '\nПосле этого выполните поиск заново.', 'Вернуть'):
+            return
+        db, batch = self.ctx.db, b['batch']
+
+        def done(r):
+            self.ctx.data_changed.emit()
+            info(self, 'Готово', f"Возвращено: {r['restored']}." + (f" Не удалось: {r['failed']}, причины в списке."
+                                                                     if r['failed'] else ''))
+        self.ctx.run('Возвращаю файлы', lambda c, p: actions.undo_batch(db, batch, cancel=c, progress=p), done)
+
+    def open_quarantine(self):
+        q = self.ctx.cfg['quarantine_dir']
+        if q and os.path.isdir(q):
+            reveal(os.path.join(q, ''))
+            return
+        info(self, 'Карантин', f'Папка карантина создаётся в корне диска, где лежал файл: {QUARANTINE_NAME}. '
+                               'Её можно задать в настройках.')
+
+
+# --- settings -----------------------------------------------------------------------------------
+
+class SettingsPage(Page):
+    key, nav_title = 'settings', 'Настройки'
+
+    def __init__(self, ctx, loader, nav):
+        super().__init__(ctx, loader, nav)
+        self.header('Настройки')
+        cfg = ctx.cfg
+        box, lay = panel(spacing=12)
+
+        self.theme = QComboBox()
+        for key, title in (('system', 'Как в Windows'), ('light', 'Светлое'), ('dark', 'Тёмное')):
+            self.theme.addItem(title, key)
+        self.theme.setCurrentIndex(max(0, self.theme.findData(cfg['theme'])))
+        self.theme.currentIndexChanged.connect(self._theme)
+        lay.addWidget(self._row('Оформление', self.theme))
+
+        self.threads = QComboBox()
+        for n, title in ((0, 'Автоматически'), (1, '1, для обычного жёсткого диска'), (2, '2'),
+                         (4, '4, для SSD'), (8, '8, для быстрого NVMe')):
+            self.threads.addItem(title, n)
+        self.threads.setCurrentIndex(max(0, self.threads.findData(cfg['threads'])))
+        self.threads.currentIndexChanged.connect(lambda: ctx.save(threads=self.threads.currentData()))
+        lay.addWidget(self._row('Одновременное чтение файлов', self.threads))
+
+        self.keep = QSpinBox()
+        self.keep.setRange(0, 200)
+        self.keep.setSpecialValueText('Хранить все')
+        self.keep.setValue(cfg['keep_scans'])
+        self.keep.valueChanged.connect(lambda v: ctx.save(keep_scans=v))
+        lay.addWidget(self._row('Сколько прошлых поисков хранить', self.keep))
+
+        self.action = action_combo(ctx)
+        self.action.currentIndexChanged.connect(lambda: ctx.save(action=self.action.currentData()))
+        lay.addWidget(self._row('Что делать с копиями по умолчанию', self.action))
+
+        self.quarantine = PathPicker(f'Не задана: {QUARANTINE_NAME} в корне того же диска', 'Папка карантина')
+        self.quarantine.set_text(cfg['quarantine_dir'])
+        self.quarantine.changed.connect(lambda t: ctx.save(quarantine_dir=t.strip()))
+        lay.addWidget(self._row('Папка карантина', self.quarantine))
+
+        self.companions = QCheckBox('Вместе с фото убирать AAE, XMP и видео Live Photo. Копия пропускается, '
+                                    'если у оставляемого файла нет таких же.')
+        self.companions.setChecked(cfg['companions'])
+        self.companions.toggled.connect(lambda v: ctx.save(companions=v))
+        lay.addWidget(self.companions)
+        self.root.addWidget(box)
+
+        box, lay = panel(spacing=10)
+        lay.addWidget(label('База данных', 'H2'))
+        self.db_size = label('', 'Muted')
+        lay.addWidget(self.db_size)
+        self.compact_btn = button('Удалить старые поиски и сжать базу', self.compact)
+        lay.addWidget(hrow(self.compact_btn, button('Показать файл базы', lambda: reveal(str(ctx.db))), None))
+        self.root.addWidget(box)
+        self.root.addStretch(1)
+        self.busy_widgets += [self.compact_btn]
+
+    def _row(self, title, widget):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        lay.addWidget(label(title, 'Muted'))
+        widget.setMaximumWidth(560)
+        lay.addWidget(widget)
+        return w
+
+    def activate(self):
+        self.db_size.setText(f'Размер: {human(queries.database_size(self.ctx.db))}. Расположение: {self.ctx.db}')
+
+    def _theme(self):
+        mode = self.theme.currentData()
+        self.ctx.save(theme=mode)
+        theme.apply(QApplication.instance(), mode)
+
+    def compact(self):
+        db, keep = self.ctx.db, self.ctx.cfg['keep_scans']
+
+        def job(cancel, progress):
+            progress('Сжимаю базу', 0, 0, '')
+            with exclusive_operation(db), connect(db) as con:
+                removed = prune_history(con, keep)
+            vacuum(db)
+            return removed
+
+        def done(removed):
+            self.activate()
+            self.ctx.data_changed.emit()
+            info(self, 'Готово', f'Удалено старых поисков: {removed}. {self.db_size.text()}')
+        self.ctx.run('Сжимаю базу', job, done)

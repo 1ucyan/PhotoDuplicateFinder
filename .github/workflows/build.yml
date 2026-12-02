@@ -1,0 +1,91 @@
+# Builds the Windows program on GitHub's servers.
+#   - every push and pull request: tests + build; the program is attached to the run as an artifact
+#   - a tag like v3.0.1: the same, plus a GitHub release with the zip
+#   - "Run workflow" button on the Actions tab: manual build
+name: Build Windows exe
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # only used to publish a release for v* tags
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.15'
+          architecture: x64
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-build.txt
+
+      - name: Install libraries (ready-made builds only)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --only-binary=:all: -r requirements.txt -r requirements-build.txt
+
+      - name: Unit tests
+        run: python -m unittest -v
+
+      - name: Interface self-test (no window)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python app.py --smoke
+
+      - name: Build
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          python tools\make_icon.py build\icon.ico
+          python -m PyInstaller --noconfirm --clean photodup.spec
+
+      - name: Check the built program
+        timeout-minutes: 5
+        run: |
+          $p = Start-Process dist\PhotoDuplicateFinder\PhotoDuplicateFinder.exe -ArgumentList '--smoke' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "Self-test of the built exe failed ($($p.ExitCode)), see app.log artifact"; exit 1 }
+          dist\PhotoDuplicateFinder\photodup-cli.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Pack
+        run: Compress-Archive -Force -Path dist\PhotoDuplicateFinder -DestinationPath dist\PhotoDuplicateFinder-win64.zip
+
+      - name: Upload program
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoDuplicateFinder-win64
+          path: dist\PhotoDuplicateFinder
+          retention-days: 30
+
+      - name: Collect logs on failure
+        if: failure()
+        run: |
+          New-Item -ItemType Directory -Force logs | Out-Null
+          Copy-Item "$env:LOCALAPPDATA\PhotoDuplicateFinder\*.log" logs -ErrorAction SilentlyContinue
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: logs
+          if-no-files-found: ignore
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist\PhotoDuplicateFinder-win64.zip --title "${{ github.ref_name }}" --generate-notes

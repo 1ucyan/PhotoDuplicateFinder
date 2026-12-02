@@ -1,0 +1,40 @@
+"""User settings stored in the database (table `settings`, JSON values)."""
+import copy
+import json
+
+DEFAULTS = {
+    'roots': [],
+    'include_video': False,
+    'incremental': True,
+    'prefilter': True,
+    'threads': 0,              # 0 = choose automatically (1 for HDD, 4 for SSD)
+    'keep_scans': 10,          # history depth; 0 = keep everything
+    'action': 'trash',         # trash | quarantine | hardlink
+    'quarantine_dir': '',      # empty = <drive>\PhotoDuplicateFinder.quarantine
+    'companions': True,        # move AAE/XMP/Live Photo MOV together with the photo
+    'similar_threshold': 6,    # Hamming distance of 64-bit dHash
+    'theme': 'system',         # system | light | dark
+    'rules': {
+        'keep_folders': [],
+        'remove_folders': [],
+        'prefer': ['not_copy_name', 'oldest', 'shallowest', 'shortest_path'],
+    },
+}
+
+
+def load(con):
+    values = copy.deepcopy(DEFAULTS)
+    for key, raw in con.execute('SELECT key, value FROM settings'):
+        if key in values:
+            try:
+                values[key] = json.loads(raw)
+            except ValueError:
+                pass
+    return values
+
+
+def save(con, **changes):
+    for key, value in changes.items():
+        if key not in DEFAULTS:
+            raise KeyError(key)
+        con.execute('INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)', (key, json.dumps(value, ensure_ascii=False)))
