@@ -124,7 +124,7 @@ class PartitionTests(Base):
             p.write_bytes(data)
             st = os.stat(p)
             rows.append(dict(path=str(p), size=st.st_size, mtime_ns=st.st_mtime_ns, ctime_ns=st.st_ctime_ns,
-                             dev=st.st_dev, ino=st.st_ino))
+                             dev=fsutil.file_id(st.st_dev), ino=fsutil.file_id(st.st_ino)))
         return rows
 
     def names(self, classes):

@@ -199,7 +199,7 @@ class ActionTests(Base):
     def test_remove_similar_checks_signature(self):
         other = self.write('other.jpg', b'other')
         st = os.stat(other)
-        entry = dict(path=str(other), size=st.st_size, mtime_ns=st.st_mtime_ns, ino=st.st_ino)
+        entry = dict(path=str(other), size=st.st_size, mtime_ns=st.st_mtime_ns, ino=fsutil.file_id(st.st_ino))
         other.write_bytes(b'changed!')
         r = actions.remove_files(self.db, 0, [entry], str(self.keep), action='quarantine', quarantine_dir=str(self.qdir))
         self.assertEqual(r['failed'], 1)
@@ -379,6 +379,75 @@ class WindowsStatTests(Base):
         with self.fake_fstat(12345), mock.patch.object(fsutil, 'check_path', lambda r: None):
             with self.assertRaises(fsutil.Changed):
                 fsutil.digest(row, lambda: None, hashlib.sha256)
+
+
+class _BigIds:
+    """A stat result whose st_dev / st_ino do not fit SQLite's signed 64-bit INTEGER, as on Windows
+    with ReFS (128-bit file IDs) or 64-bit volume serial numbers."""
+
+    def __init__(self, st):
+        self._st = st
+
+    def __getattr__(self, name):
+        value = getattr(self._st, name)
+        if name == 'st_ino':
+            return value + (1 << 100)
+        if name == 'st_dev':
+            return value + (1 << 63)
+        return value
+
+    def __getitem__(self, i):
+        return self._st[i]
+
+
+class BigFileIdMixin:
+    def setUp(self):
+        super().setUp()
+        self._patchers = []
+        for name in ('stat', 'lstat', 'fstat'):
+            real = getattr(os, name)
+            patcher = mock.patch.object(os, name, lambda *a, _real=real, **kw: _BigIds(_real(*a, **kw)))
+            patcher.start()
+            self._patchers.append(patcher)
+
+    def tearDown(self):
+        # Restore os.stat before the temporary folder is removed: shutil.rmtree compares stats.
+        for patcher in self._patchers:
+            patcher.stop()
+        super().tearDown()
+
+
+class BigFileIdActionTests(BigFileIdMixin, ActionTests):
+    """Every action test again, with file IDs that overflow SQLite INTEGER."""
+
+
+class BigFileIdScanTests(BigFileIdMixin, Base):
+    def test_scan_cache_and_hardlinks(self):
+        self.write('a/x.jpg', blob(1))
+        self.write('b/x.jpg', blob(1))
+        try:
+            os.link(self.root / 'a/x.jpg', self.root / 'a/z_link.jpg')
+        except OSError:
+            self.skipTest('hardlinks unavailable')
+        first = self.summary(self.scan())
+        self.assertEqual((first['groups'], first['copies'], first['errors']), (1, 1, 0))
+        with db.connect(self.db) as con:
+            ids = con.execute('SELECT dev, ino FROM files').fetchall()
+            status = con.execute("SELECT status FROM files WHERE path LIKE '%z_link.jpg'").fetchone()[0]
+        self.assertTrue(all(-(1 << 63) <= v < (1 << 63) for row in ids for v in row))
+        self.assertEqual(status, 'hardlink')
+        second = self.scan()
+        with db.connect(self.db) as con:
+            m = queries.metrics(con, second)
+        self.assertEqual(m['hash_reads'], 0)
+
+    def test_file_id_mapping(self):
+        self.assertEqual(fsutil.file_id(12345), 12345)
+        self.assertEqual(fsutil.file_id((1 << 64) - 1), -1)
+        wide = fsutil.file_id((1 << 100) + 7)
+        self.assertTrue(-(1 << 63) <= wide < (1 << 63))
+        self.assertEqual(wide, fsutil.file_id((1 << 100) + 7))
+        self.assertNotEqual(wide, fsutil.file_id((1 << 100) + 8))
 
 
 if __name__ == '__main__':

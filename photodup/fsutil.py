@@ -1,4 +1,5 @@
 """Filesystem primitives: stable reads, hashing, byte comparison, directory walking, recycle bin."""
+import hashlib
 import os
 import stat
 from contextlib import ExitStack, contextmanager
@@ -36,8 +37,29 @@ def extension(name):
     return os.path.splitext(name)[1][1:].lower()
 
 
+_INT64 = 1 << 63
+
+
+def file_id(value):
+    """Fit st_dev / st_ino into SQLite's signed 64-bit INTEGER.
+
+    Windows reports values that do not fit: 64-bit volume serial numbers and NTFS file references
+    with a high sequence number can reach 2**63 and above, and ReFS (including Dev Drive) uses
+    128-bit file IDs. Values that already fit are kept as they are, so databases written by
+    earlier versions stay valid. Unsigned 64-bit values are stored in two's complement, which is
+    lossless; wider IDs are reduced to a 64-bit BLAKE2b digest, where a collision is astronomically
+    unlikely and would at worst make two files look like one hardlink (they are then left alone).
+    """
+    if -_INT64 <= value < _INT64:
+        return value
+    if 0 <= value < 2 * _INT64:
+        return value - 2 * _INT64
+    raw = value.to_bytes((value.bit_length() + 8) // 8, 'little', signed=True)
+    return int.from_bytes(hashlib.blake2b(raw, digest_size=8).digest(), 'little', signed=True)
+
+
 def signature(st):
-    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_dev, st.st_ino)
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, file_id(st.st_dev), file_id(st.st_ino))
 
 
 def expected(row):
@@ -51,7 +73,7 @@ def _changed(row, fields=()):
 
 def _differences(st, row, ctime_values):
     found = [k for k, v in zip(('size', 'mtime_ns', 'dev', 'ino'),
-                               (st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino)) if v != row[k]]
+                               (st.st_size, st.st_mtime_ns, file_id(st.st_dev), file_id(st.st_ino))) if v != row[k]]
     if row['ctime_ns'] not in ctime_values:
         found.append('ctime_ns')
     return found

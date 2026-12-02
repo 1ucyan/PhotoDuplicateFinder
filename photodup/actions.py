@@ -9,7 +9,7 @@ import secrets
 from datetime import datetime
 
 from .db import connect, exclusive_operation, now
-from .fsutil import (Cancelled, Changed, break_hardlink, check_path, check_stat, companion_kind, companions,
+from .fsutil import (Cancelled, Changed, break_hardlink, check_path, check_stat, companion_kind, companions, file_id,
                      files_identical, is_reparse_point, make_stop, move_to_quarantine, recycle,
                      replace_with_hardlink, restore_from_quarantine, snapshot)
 from .hashing import ALGORITHM
@@ -310,7 +310,7 @@ def remove_files(db, sid, entries, keep_path, *, action='trash', quarantine_dir=
                 if os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(keep_path)):
                     raise Changed('Это оставляемый файл')
                 st = os.stat(path, follow_symlinks=False)
-                if (st.st_size, st.st_mtime_ns, st.st_ino) != (e['size'], e['mtime_ns'], e['ino']):
+                if (st.st_size, st.st_mtime_ns, file_id(st.st_ino)) != (e['size'], e['mtime_ns'], e['ino']):
                     raise Changed('Файл изменился после анализа')
                 extra = companions_of(path, keep_path) if companions else []
                 dest = ex.run(path, keep_path)
