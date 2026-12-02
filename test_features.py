@@ -518,6 +518,56 @@ class BuildTrimTests(unittest.TestCase):
                      'PySide6\\plugins\\tls\\qschannelbackend.dll', 'PySide6\\plugins\\platforms\\qdirect2d.dll'):
             self.assertFalse(self.mod.keep(dest), dest)
 
+    def load_tool(self, name):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).parent / 'tools' / f'{name}.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_x265_stub_is_a_dll_exporting_zero_functions(self):
+        stub = self.load_tool('x265_stub')
+        data = stub.build_stub('libx265-217-abc.dll', ['x265_cleanup', 'x265_api_get_217'])
+        self.assertEqual(data[:2], b'MZ')
+        self.assertEqual(stub.pe_exports(data), ['x265_api_get_217', 'x265_cleanup'])
+        self.assertEqual(stub.pe_imports(data), {})
+        for i in range(2):                     # code at file offset 0x200, 16 bytes per function
+            self.assertEqual(data[0x200 + 16 * i:0x200 + 16 * i + 3], b'\x31\xC0\xC3')
+
+    def test_x265_stub_only_for_known_imports(self):
+        stub = self.load_tool('x265_stub')
+        heif = self.tmp_file('libheif-1.dll', b'MZ')
+        x265 = self.tmp_file('libx265-217-abc.dll', b'MZ' + b'\0' * 4096)
+        toc = [('libheif-1.dll', heif, 'BINARY'), ('libx265-217-abc.dll', x265, 'BINARY'),
+               ('python315.dll', heif, 'BINARY')]
+        work = str(Path(heif).parent / 'stub')
+        with mock.patch.object(stub, 'pe_imports', return_value={'libx265-217-abc.dll': ['x265_api_get_217', 'x265_cleanup']}):
+            new = stub.stub_x265(toc, work, log=lambda m: None)
+        self.assertNotEqual(new[1][1], x265)
+        self.assertEqual((new[0], new[2]), (toc[0], toc[2]))
+        self.assertEqual(stub.pe_exports(Path(new[1][1]).read_bytes()), ['x265_api_get_217', 'x265_cleanup'])
+        with mock.patch.object(stub, 'pe_imports',
+                               return_value={'libx265-217-abc.dll': ['x265_api_get_217', 'x265_encoder_open_217']}):
+            self.assertIs(stub.stub_x265(toc, work, log=lambda m: None), toc)
+
+    def tmp_file(self, name, data):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(__import__('shutil').rmtree, folder, True)
+        path = os.path.join(folder, name)
+        with open(path, 'wb') as f:
+            f.write(data)
+        return path
+
+    def test_avif_skipped_without_codec(self):
+        from photodup import imaging
+        import sys
+        features = SimpleNamespace(check=lambda name: name != 'avif')
+        fake_pil = SimpleNamespace(features=features)
+        with mock.patch.object(imaging, '_decodable', None), \
+                mock.patch.dict(sys.modules, {'PIL': fake_pil, 'PIL.features': features}):
+            self.assertNotIn('avif', imaging.decodable_ext())
+            self.assertIn('heic', imaging.decodable_ext())
+
     def test_trim_keeps_toc_shape(self):
         toc = [('PySide6\\Qt6Core.dll', 'C:/x/Qt6Core.dll', 'BINARY'), ('PySide6\\opengl32sw.dll', 'C:/x/o.dll', 'BINARY')]
         self.assertEqual(self.mod.trim(toc), toc[:1])

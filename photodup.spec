@@ -13,15 +13,22 @@ EXCLUDES += ['unittest', 'doctest', 'pydoc', 'pdb', 'lib2to3', 'xmlrpc', 'test',
              # no network: OpenSSL (libssl/libcrypto, ~7 MB); hashlib falls back to built-in hashes
              'ssl', '_ssl', '_hashlib',
              # Pythonwin GUI parts of pywin32 (mfc140u.dll, ~5 MB); only the shell API is used
-             'win32ui', 'win32uiole', 'dde', 'pywin']
+             'win32ui', 'win32uiole', 'dde', 'pywin',
+             # Pillow's AVIF codec (~7.5 MB): AVIF files are still compared as duplicates,
+             # they just get no thumbnail (photodup.imaging.decodable_ext)
+             'PIL._avif']
 
 import os, sys
 sys.path.insert(0, os.path.join(SPECPATH, 'tools'))
 from pyi_trim import trim  # drops unused Qt pieces, see tools/pyi_trim.py
+from x265_stub import stub_x265  # HEIC encoder -> 1 KB stub, see tools/x265_stub.py
 
 gui = Analysis(['app.py'], pathex=['.'], hiddenimports=HIDDEN, excludes=EXCLUDES)
 cli = Analysis(['cli.py'], pathex=['.'], hiddenimports=HIDDEN, excludes=EXCLUDES + ['PySide6'])
 gui.binaries, gui.datas = trim(gui.binaries), trim(gui.datas)
+STUB_DIR = os.path.join(SPECPATH, 'build', 'x265stub')
+gui.binaries = stub_x265(gui.binaries, STUB_DIR)
+cli.binaries = stub_x265(cli.binaries, STUB_DIR)
 
 gui_exe = EXE(PYZ(gui.pure), gui.scripts, [], exclude_binaries=True, name='PhotoDuplicateFinder',
               console=False, icon=ICON, upx=False)

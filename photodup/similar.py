@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 from .db import connect, now
 from .fsutil import make_stop
-from .imaging import DECODABLE_EXT, analyze
+from .imaging import analyze, decodable_ext
 
 
 def _noop(*_):
@@ -33,10 +33,11 @@ def _candidates(con, sid):
         WHERE f.scan_id=? AND f.status NOT IN ('removed','linked','hardlink','error')
         ORDER BY f.path''', (sid,)).fetchall()
     result = []
+    exts = decodable_ext()
     for r in rows:
         if r['status'] == 'duplicate' and not r['is_reference']:
             continue  # an exact copy: already handled on the duplicates page
-        if r['path'].rsplit('.', 1)[-1].lower() in DECODABLE_EXT:
+        if r['path'].rsplit('.', 1)[-1].lower() in exts:
             result.append(dict(r))
     return result
 

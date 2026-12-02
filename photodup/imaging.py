@@ -16,6 +16,28 @@ _heif_ready = False
 DECODABLE_EXT = frozenset('jpg jpeg jpe jfif png heic heif hif webp tif tiff bmp dib gif avif'.split())
 
 
+def decodable_ext():
+    """DECODABLE_EXT minus formats this build cannot open.
+
+    The Windows exe leaves out Pillow's AVIF codec (7.5 MB): AVIF files are still compared byte by
+    byte as duplicates, they only get no thumbnail and are not analysed for similar photos.
+    """
+    global _decodable
+    if _decodable is None:
+        exts = set(DECODABLE_EXT)
+        try:
+            from PIL import features
+            if not features.check('avif'):
+                exts.discard('avif')
+        except Exception:
+            exts.discard('avif')
+        _decodable = frozenset(exts)
+    return _decodable
+
+
+_decodable = None
+
+
 def register_heif():
     global _heif_ready
     with _heif_lock:

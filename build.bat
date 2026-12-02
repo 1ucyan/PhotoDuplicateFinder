@@ -56,6 +56,11 @@ if errorlevel 1 (
   goto fail
 )
 
+echo === HEIC sample for the self-tests ===
+"%PY%" tools\make_heic_sample.py heic-sample\sample.heic
+if errorlevel 1 goto fail
+set "PHOTODUP_SMOKE_HEIC=%CD%\heic-sample\sample.heic"
+
 echo === Unit tests ===
 "%PY%" -m unittest -q
 if errorlevel 1 goto fail

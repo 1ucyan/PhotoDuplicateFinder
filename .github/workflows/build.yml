@@ -51,6 +51,12 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --only-binary=:all: -r requirements.txt -r requirements-build.txt
 
+      - name: Make a HEIC sample for the self-tests
+        working-directory: ${{ env.SRC }}
+        run: |
+          python tools\make_heic_sample.py heic-sample\sample.heic
+          "PHOTODUP_SMOKE_HEIC=$((Resolve-Path heic-sample\sample.heic).Path)" >> $env:GITHUB_ENV
+
       - name: Unit tests
         working-directory: ${{ env.SRC }}
         run: python -m unittest -v

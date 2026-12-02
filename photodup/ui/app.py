@@ -213,6 +213,17 @@ def _smoke_steps(app, errors):
                 __import__(module)
             except Exception as e:
                 errors.append(f'import {module}: {e}')
+        heic = os.environ.get('PHOTODUP_SMOKE_HEIC')   # set by build.bat and the GitHub build
+        if heic:
+            # The exe carries a stub instead of the HEIC encoder: reading must still work.
+            try:
+                from ..imaging import analyze, make_thumbnail
+                thumb = make_thumbnail(heic, (64, 64))
+                key, dhash_value = analyze(heic)[:2]
+                if not (thumb.width and thumb.height and key and dhash_value):
+                    errors.append('HEIC: empty result')
+            except Exception as e:
+                errors.append(f'HEIC {heic}: {e!r}')
         import hashlib                                 # built-in hashes, no OpenSSL in the exe
         if hashlib.sha256(b'x').hexdigest()[:8] != '2d711642' or len(hashlib.blake2b(b'x').digest()) != 64:
             errors.append('hashlib: unexpected digest')
