@@ -113,6 +113,18 @@ def _free_name(path):
     return f'{stem} ({n}){ext}'
 
 
+def _inside(path, root):
+    """Path relative to root; refuses a file that is not inside root (it would land outside the archive)."""
+    for candidate in (path, os.path.realpath(path)):
+        try:
+            rel = os.path.relpath(candidate, root)
+        except ValueError:      # another drive on Windows
+            continue
+        if rel != os.pardir and not rel.startswith(os.pardir + os.sep) and not os.path.isabs(rel):
+            return rel
+    raise OSError(f'Файл не находится в папке источника {root}')
+
+
 def copy_missing(paths, source_root, dest_root, *, layout='keep', cancel=None, progress=_noop):
     """Copy files into the archive. layout: 'keep' = same subfolders, 'date' = YYYY/MM by shooting date.
 
@@ -120,6 +132,9 @@ def copy_missing(paths, source_root, dest_root, *, layout='keep', cancel=None, p
     """
     stop = make_stop(cancel)
     done, failed = [], []
+    # Scanned paths are in their final long form; the folders may be given as short names or links.
+    source_root = os.path.realpath(source_root)
+    dest_root = os.path.realpath(dest_root)
     for i, src in enumerate(paths, 1):
         stop()
         try:
@@ -127,8 +142,10 @@ def copy_missing(paths, source_root, dest_root, *, layout='keep', cancel=None, p
                 d = _taken_date(src)
                 rel = os.path.join(f'{d:%Y}', f'{d:%m}', os.path.basename(src))
             else:
-                rel = os.path.relpath(src, source_root)
+                rel = _inside(src, source_root)
             dest = _free_name(os.path.join(dest_root, rel))
+            if os.path.commonpath([dest_root, os.path.realpath(dest)]) != dest_root:
+                raise OSError(f'Копия оказалась бы вне папки архива: {dest}')
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             shutil.copy2(src, dest)
             if not files_identical(snapshot(src), snapshot(dest), stop):

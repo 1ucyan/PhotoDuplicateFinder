@@ -24,7 +24,8 @@ def no_trash(test):
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.base = Path(self.tmp.name)
+        # resolve(): on Windows the temp folder may be a short name (C:\Users\RUNNER~1\...).
+        self.base = Path(self.tmp.name).resolve()
         self.root = self.base / 'photos'
         self.root.mkdir()
         self.db = self.base / 'test.sqlite3'

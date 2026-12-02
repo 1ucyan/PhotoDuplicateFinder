@@ -35,7 +35,8 @@ def blob(seed, size=BIG):
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.base = Path(self.tmp.name)
+        # resolve(): on Windows the temp folder may be a short name (C:\Users\RUNNER~1\...).
+        self.base = Path(self.tmp.name).resolve()
         self.root = self.base / 'photos'
         self.root.mkdir()
         self.db = self.base / 'test.sqlite3'
@@ -448,6 +449,46 @@ class BigFileIdScanTests(BigFileIdMixin, Base):
         self.assertTrue(-(1 << 63) <= wide < (1 << 63))
         self.assertEqual(wide, fsutil.file_id((1 << 100) + 7))
         self.assertNotEqual(wide, fsutil.file_id((1 << 100) + 8))
+
+
+class PathAliasTests(Base):
+    """Folders given in another form than the scanned paths (Windows short names such as
+    C:\\Users\\RUNNER~1, junctions, symlinks) must still match. A symlink stands in for the alias."""
+
+    def alias(self):
+        link = self.base.parent / (self.base.name + '_alias')
+        try:
+            os.symlink(self.base, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest('symlinks unavailable')
+        self.addCleanup(os.unlink, link)
+        return link
+
+    def test_rule_folder_given_through_alias(self):
+        alias = self.alias()
+        older = self.write('Downloads/a.jpg', b'one')
+        self.write('Archive/2019/deep/a.jpg', b'one')
+        os.utime(older, ns=(1_000_000_000, 1_000_000_000))  # without the rule, Downloads would win
+        sid = self.scan()
+        rules = plan.Rules(keep_folders=[str(alias / 'photos' / 'Archive')])
+        with db.connect(self.db) as con:
+            [item] = plan.build_plan(con, sid, rules)
+        self.assertIn('Archive', item.keeper['path'])
+
+    def test_copy_with_source_and_dest_through_alias(self):
+        alias = self.alias()
+        card = self.base / 'card'
+        self.write('../card/DCIM/b.jpg', b'new photo')
+        done, failed = copy_missing([str(card / 'DCIM/b.jpg')], str(alias / 'card'), str(alias / 'import'))
+        self.assertEqual((len(done), failed), (1, []))
+        self.assertEqual((self.base / 'import/DCIM/b.jpg').read_bytes(), b'new photo')
+
+    def test_file_outside_source_is_not_copied(self):
+        outside = self.write('elsewhere/x.jpg', b'x')
+        (self.base / 'card').mkdir()
+        done, failed = copy_missing([str(outside)], str(self.base / 'card'), str(self.base / 'import'))
+        self.assertEqual((done, len(failed)), ([], 1))
+        self.assertEqual(sorted(p for p in self.base.rglob('*') if p.is_file() and p.suffix == '.jpg'), [outside])
 
 
 if __name__ == '__main__':

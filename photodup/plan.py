@@ -20,7 +20,9 @@ def looks_like_copy(path):
 
 
 def _norm(p):
-    return os.path.normcase(os.path.abspath(p)).rstrip('\\/') + os.sep
+    # realpath, not abspath: the user may give a folder as a Windows short name (C:\PROGRA~1),
+    # through a symlink or junction, while scanned paths are always in their final long form.
+    return os.path.normcase(os.path.realpath(p)).rstrip('\\/') + os.sep
 
 
 def _folder_rank(path, folders):
