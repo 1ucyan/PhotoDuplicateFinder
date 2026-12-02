@@ -79,6 +79,12 @@ if errorlevel 1 goto smokefail
 dist\PhotoDuplicateFinder\photodup-cli.exe --help >nul
 if errorlevel 1 goto fail
 
+echo === Building the single-file exe ===
+"%PY%" -m PyInstaller --noconfirm --clean --distpath dist-onefile photodup-onefile.spec
+if errorlevel 1 goto fail
+start "" /wait dist-onefile\PhotoDuplicateFinder.exe --smoke
+if errorlevel 1 goto smokefail
+
 echo === Packing ===
 powershell -NoProfile -Command "Compress-Archive -Force -Path dist\PhotoDuplicateFinder -DestinationPath dist\PhotoDuplicateFinder-3.0-win64.zip"
 if errorlevel 1 goto fail
@@ -87,6 +93,7 @@ echo.
 echo Done, built with Python %PYVER%.
 echo   Program: dist\PhotoDuplicateFinder\PhotoDuplicateFinder.exe
 echo   Archive: dist\PhotoDuplicateFinder-3.0-win64.zip
+echo   Single file: dist-onefile\PhotoDuplicateFinder.exe
 pause
 exit /b 0
 
