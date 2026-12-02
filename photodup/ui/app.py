@@ -203,7 +203,7 @@ def _smoke_steps(app, errors):
                 (root / 'Backup' / name).write_bytes((root / 'Archive' / name).read_bytes())
         db = Path(tmp) / 'smoke.sqlite3'
         scanmod.scan(db, [root])                       # real BLAKE3: checks the bundled library too
-        modules = ['blake3', 'PIL', 'pillow_heif', 'pillow_heif._pillow_heif', 'send2trash']
+        modules = ['blake3', 'PIL', 'pillow_heif', '_pillow_heif', 'send2trash']
         if sys.platform == 'win32':
             # The recycle bin goes through pywin32 (fsutil.recycle); plain `import send2trash`
             # would quietly fall back to the legacy backend if pywin32 were broken.
