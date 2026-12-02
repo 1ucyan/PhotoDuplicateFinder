@@ -23,7 +23,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Find the sources
         run: |
@@ -40,7 +40,7 @@ jobs:
           "SRC=$src" >> $env:GITHUB_ENV
           Write-Host "Sources: $src"
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.15'
           architecture: x64
@@ -115,14 +115,14 @@ jobs:
           $lines | Write-Host
 
       - name: Upload program
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: PhotoDuplicateFinder-win64
           path: ${{ env.SRC }}/dist/PhotoDuplicateFinder
           retention-days: 30
 
       - name: Upload single-file program
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: PhotoDuplicateFinder-win64-onefile
           path: |
@@ -138,7 +138,7 @@ jobs:
 
       - name: Upload logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: logs
           path: logs
