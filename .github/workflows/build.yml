@@ -1,0 +1,110 @@
+# Builds the Windows program on GitHub's servers.
+# Works with either repository layout:
+#   - the project files themselves (app.py at the top of the repository), or
+#   - just the source archive PhotoDuplicateFinder*.zip (handy when uploading from a phone).
+# Triggers: every push, a tag like v3.0.1 (also publishes a release), or "Run workflow" on the Actions tab.
+name: Build Windows exe
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # only used to publish a release for v* tags
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the sources
+        run: |
+          if (Test-Path app.py) { $src = '.' }
+          else {
+            $zip = Get-ChildItem -File -Filter 'PhotoDuplicateFinder*.zip' | Sort-Object LastWriteTime | Select-Object -Last 1
+            if (-not $zip) { Write-Error 'Neither app.py nor PhotoDuplicateFinder*.zip found in the repository'; exit 1 }
+            Write-Host "Unpacking $($zip.Name)"
+            Expand-Archive $zip.FullName -DestinationPath _src -Force
+            $app = Get-ChildItem _src -Recurse -File -Filter app.py | Select-Object -First 1
+            if (-not $app) { Write-Error "app.py not found inside $($zip.Name)"; exit 1 }
+            $src = Resolve-Path -Relative $app.DirectoryName
+          }
+          "SRC=$src" >> $env:GITHUB_ENV
+          Write-Host "Sources: $src"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.15'
+          architecture: x64
+
+      - name: Install libraries (ready-made builds only)
+        working-directory: ${{ env.SRC }}
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --only-binary=:all: -r requirements.txt -r requirements-build.txt
+
+      - name: Unit tests
+        working-directory: ${{ env.SRC }}
+        run: python -m unittest -v
+
+      - name: Interface self-test (no window)
+        working-directory: ${{ env.SRC }}
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python app.py --smoke
+
+      - name: Build
+        working-directory: ${{ env.SRC }}
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          python tools\make_icon.py build\icon.ico
+          python -m PyInstaller --noconfirm --clean photodup.spec
+
+      - name: Check the built program
+        working-directory: ${{ env.SRC }}
+        timeout-minutes: 5
+        run: |
+          $p = Start-Process dist\PhotoDuplicateFinder\PhotoDuplicateFinder.exe -ArgumentList '--smoke' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "Self-test of the built exe failed ($($p.ExitCode)), see the logs artifact"; exit 1 }
+          dist\PhotoDuplicateFinder\photodup-cli.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Pack
+        working-directory: ${{ env.SRC }}
+        run: Compress-Archive -Force -Path dist\PhotoDuplicateFinder -DestinationPath dist\PhotoDuplicateFinder-win64.zip
+
+      - name: Upload program
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoDuplicateFinder-win64
+          path: ${{ env.SRC }}/dist/PhotoDuplicateFinder
+          retention-days: 30
+
+      - name: Collect logs on failure
+        if: failure()
+        run: |
+          New-Item -ItemType Directory -Force logs | Out-Null
+          Copy-Item "$env:LOCALAPPDATA\PhotoDuplicateFinder\*.log" logs -ErrorAction SilentlyContinue
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: logs
+          if-no-files-found: ignore
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: ${{ env.SRC }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist\PhotoDuplicateFinder-win64.zip --title "${{ github.ref_name }}" --generate-notes
