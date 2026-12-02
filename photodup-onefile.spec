@@ -10,7 +10,11 @@ EXCLUDES = ['tkinter', 'PySide6.QtQml', 'PySide6.QtQuick', 'PySide6.QtQuickWidge
 HIDDEN = ['pillow_heif', 'send2trash.win.modern', 'win32com.shell.shell']
 ICON = 'build/icon.ico'
 # Python modules the program never imports at run time.
-EXCLUDES += ['unittest', 'doctest', 'pydoc', 'pdb', 'lib2to3', 'xmlrpc', 'test']
+EXCLUDES += ['unittest', 'doctest', 'pydoc', 'pdb', 'lib2to3', 'xmlrpc', 'test',
+             # no network: OpenSSL (libssl/libcrypto, ~7 MB); hashlib falls back to built-in hashes
+             'ssl', '_ssl', '_hashlib',
+             # Pythonwin GUI parts of pywin32 (mfc140u.dll, ~5 MB); only the shell API is used
+             'win32ui', 'win32uiole', 'dde', 'pywin']
 
 import os, sys
 sys.path.insert(0, os.path.join(SPECPATH, 'tools'))

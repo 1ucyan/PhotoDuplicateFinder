@@ -203,11 +203,19 @@ def _smoke_steps(app, errors):
                 (root / 'Backup' / name).write_bytes((root / 'Archive' / name).read_bytes())
         db = Path(tmp) / 'smoke.sqlite3'
         scanmod.scan(db, [root])                       # real BLAKE3: checks the bundled library too
-        for module in ('blake3', 'PIL', 'pillow_heif', 'send2trash'):
+        modules = ['blake3', 'PIL', 'pillow_heif', 'pillow_heif._pillow_heif', 'send2trash']
+        if sys.platform == 'win32':
+            # The recycle bin goes through pywin32 (fsutil.recycle); plain `import send2trash`
+            # would quietly fall back to the legacy backend if pywin32 were broken.
+            modules += ['pythoncom', 'win32com.shell.shell', 'send2trash.win.modern']
+        for module in modules:
             try:
                 __import__(module)
             except Exception as e:
                 errors.append(f'import {module}: {e}')
+        import hashlib                                 # built-in hashes, no OpenSSL in the exe
+        if hashlib.sha256(b'x').hexdigest()[:8] != '2d711642' or len(hashlib.blake2b(b'x').digest()) != 64:
+            errors.append('hashlib: unexpected digest')
         theme.apply(app, 'light')
         window = _window_class()(db)
         window.show()
