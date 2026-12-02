@@ -9,9 +9,16 @@ EXCLUDES = ['tkinter', 'PySide6.QtQml', 'PySide6.QtQuick', 'PySide6.QtQuickWidge
             'PySide6.QtHelp', 'PySide6.QtMultimedia']
 HIDDEN = ['pillow_heif', 'send2trash.win.modern', 'win32com.shell.shell']
 ICON = 'build/icon.ico'
+# Python modules the program never imports at run time.
+EXCLUDES += ['unittest', 'doctest', 'pydoc', 'pdb', 'lib2to3', 'xmlrpc', 'test']
+
+import os, sys
+sys.path.insert(0, os.path.join(SPECPATH, 'tools'))
+from pyi_trim import trim  # drops unused Qt pieces, see tools/pyi_trim.py
 
 gui = Analysis(['app.py'], pathex=['.'], hiddenimports=HIDDEN, excludes=EXCLUDES)
 cli = Analysis(['cli.py'], pathex=['.'], hiddenimports=HIDDEN, excludes=EXCLUDES + ['PySide6'])
+gui.binaries, gui.datas = trim(gui.binaries), trim(gui.datas)
 
 EXE(PYZ(gui.pure), gui.scripts, gui.binaries, gui.datas, [], name='PhotoDuplicateFinder',
     console=False, icon=ICON, upx=False, strip=False)

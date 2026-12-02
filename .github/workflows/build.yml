@@ -97,6 +97,23 @@ jobs:
           Copy-Item dist-onefile\PhotoDuplicateFinder.exe dist\PhotoDuplicateFinder-win64-onefile.exe
           Copy-Item dist-onefile\photodup-cli.exe dist\photodup-cli-win64-onefile.exe
 
+      - name: Report sizes
+        working-directory: ${{ env.SRC }}
+        run: |
+          $mb = { param($b) '{0:N1} MB' -f ($b / 1MB) }
+          $folder = (Get-ChildItem dist\PhotoDuplicateFinder -Recurse -File | Measure-Object Length -Sum).Sum
+          $lines = @('## Sizes', '', '| What | Size |', '|---|---|',
+            "| Folder build, unpacked | $(& $mb $folder) |",
+            "| Folder build, zip | $(& $mb (Get-Item dist\PhotoDuplicateFinder-win64.zip).Length) |",
+            "| Single-file PhotoDuplicateFinder.exe | $(& $mb (Get-Item dist-onefile\PhotoDuplicateFinder.exe).Length) |",
+            "| Single-file photodup-cli.exe | $(& $mb (Get-Item dist-onefile\photodup-cli.exe).Length) |",
+            '', '### Largest files of the folder build', '', '| File | Size |', '|---|---|')
+          $root = (Resolve-Path dist\PhotoDuplicateFinder).Path
+          Get-ChildItem dist\PhotoDuplicateFinder -Recurse -File | Sort-Object Length -Descending | Select-Object -First 20 |
+            ForEach-Object { $lines += "| $($_.FullName.Substring($root.Length + 1)) | $(& $mb $_.Length) |" }
+          $lines | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          $lines | Write-Host
+
       - name: Upload program
         uses: actions/upload-artifact@v4
         with:

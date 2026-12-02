@@ -491,5 +491,37 @@ class PathAliasTests(Base):
         self.assertEqual(sorted(p for p in self.base.rglob('*') if p.is_file() and p.suffix == '.jpg'), [outside])
 
 
+class BuildTrimTests(unittest.TestCase):
+    """tools/pyi_trim.py decides what the exe carries; keep what the program loads, drop the rest."""
+
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('pyi_trim', Path(__file__).parent / 'tools' / 'pyi_trim.py')
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+
+    def test_needed_parts_stay(self):
+        for dest in ('PySide6\\Qt6Core.dll', 'PySide6\\Qt6Gui.dll', 'PySide6\\Qt6Widgets.dll',
+                     'PySide6\\QtWidgets.pyd', 'PySide6\\pyside6.abi3.dll', 'shiboken6\\shiboken6.abi3.dll',
+                     'PySide6\\plugins\\platforms\\qwindows.dll', 'PySide6\\plugins\\platforms\\qoffscreen.dll',
+                     'PySide6\\plugins\\styles\\qmodernwindowsstyle.dll', 'PySide6\\MSVCP140.dll',
+                     'python315.dll', 'PIL\\_imaging.cp315-win_amd64.pyd', 'pillow_heif\\_pillow_heif.pyd',
+                     'pywin32_system32\\pythoncom315.dll'):
+            self.assertTrue(self.mod.keep(dest), dest)
+
+    def test_unused_parts_go(self):
+        for dest in ('PySide6\\opengl32sw.dll', 'PySide6\\d3dcompiler_47.dll', 'PySide6\\Qt6Pdf.dll',
+                     'PySide6\\Qt6Network.dll', 'PySide6\\Qt6Svg.dll', 'PySide6\\Qt6Qml.dll',
+                     'PySide6\\Qt6VirtualKeyboard.dll', 'PySide6\\translations\\qtbase_ru.qm',
+                     'PySide6\\plugins\\imageformats\\qjpeg.dll', 'PySide6\\plugins\\iconengines\\qsvgicon.dll',
+                     'PySide6\\plugins\\platforminputcontexts\\qtvirtualkeyboardplugin.dll',
+                     'PySide6\\plugins\\tls\\qschannelbackend.dll', 'PySide6\\plugins\\platforms\\qdirect2d.dll'):
+            self.assertFalse(self.mod.keep(dest), dest)
+
+    def test_trim_keeps_toc_shape(self):
+        toc = [('PySide6\\Qt6Core.dll', 'C:/x/Qt6Core.dll', 'BINARY'), ('PySide6\\opengl32sw.dll', 'C:/x/o.dll', 'BINARY')]
+        self.assertEqual(self.mod.trim(toc), toc[:1])
+
+
 if __name__ == '__main__':
     unittest.main()
