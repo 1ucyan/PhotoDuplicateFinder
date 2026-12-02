@@ -12,6 +12,7 @@ DEFAULTS = {
     'action': 'trash',         # trash | quarantine | hardlink
     'quarantine_dir': '',      # empty = <drive>\PhotoDuplicateFinder.quarantine
     'companions': True,        # move AAE/XMP/Live Photo MOV together with the photo
+    'no_confirm': False,       # remove photos and folders without the confirmation question
     'similar_threshold': 6,    # Hamming distance of 64-bit dHash
     'theme': 'system',         # system | light | dark
     'rules': {

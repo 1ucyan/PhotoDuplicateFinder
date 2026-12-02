@@ -374,6 +374,33 @@ def _smoke_steps(app, errors):
         imp.archive.set_folders([str(root / 'Archive')])
         imp.check()
         wait_idle()
+        # folder pairs: several rows, buttons above their columns, removal of a backup folder
+        folders = window.nav('folders')
+        wait_idle()
+        if not folders.rows:
+            errors.append('no folder pairs shown')
+        else:
+            folders.table.selectAll()
+            pump(50)
+            if not folders.remove_folder_btn.isEnabled() or folders.use_btn.isEnabled() != (len(folders.rows) == 1):
+                errors.append('folder buttons do not follow a multi-row selection')
+            header = folders.table.horizontalHeader()
+            if abs(folders.remove_copy_btn.x() - header.sectionViewportPosition(1)) > 6:
+                errors.append('"Удалить копию папки" is not above its column')
+            backup = str(root / 'Backup')
+            pick = [i for i, o in enumerate(folders.rows) if o.folder == backup]
+            if pick:
+                folders.table.clearSelection()
+                folders.table.selectRow(pick[0])
+                folders.action.setCurrentIndex(folders.action.findData('quarantine'))
+                window.ctx.save(no_confirm=True, quarantine_dir=str(root.parent / 'quarantine'))
+                folders.remove(copy=False)
+                wait_idle()
+                window.ctx.save(no_confirm=False)
+                if not all((root / 'Archive' / n).exists() for n in ('a.jpg', 'b.png')):
+                    errors.append('folder removal touched the kept folder')
+                if (root / 'Backup').exists() and any((root / 'Backup').iterdir()):
+                    errors.append(f'Backup not emptied: {[p.name for p in (root / "Backup").iterdir()]}')
         # themed message dialog: build and close without waiting for a click
         from .widgets import MessageDialog
         for kind, yes in (('info', None), ('question', 'Продолжить'), ('warn', 'Убрать')):

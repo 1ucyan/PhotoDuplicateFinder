@@ -7,7 +7,7 @@ import traceback
 from collections import OrderedDict
 from datetime import datetime
 
-from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QAction, QFontMetrics, QImage, QPixmap
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
                                QListWidget, QMenu, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
@@ -168,6 +168,13 @@ class MessageDialog(QDialog):
 def ask(parent, title, text, yes='Продолжить', danger=False):
     dialog = MessageDialog(parent, title, text, 'warn' if danger else 'question', yes=yes, danger=danger)
     return dialog.exec() == QDialog.DialogCode.Accepted
+
+
+def confirm_removal(ctx, parent, title, text, yes):
+    """The question before photos or folders are removed, unless switched off in the settings."""
+    if ctx.cfg.get('no_confirm'):
+        return True
+    return ask(parent, title, text, yes, True)
 
 
 def info(parent, title, text):
@@ -510,6 +517,46 @@ class LightTable(QFrame):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         QTimer.singleShot(0, self._reflow)
+
+
+class ColumnBar(QWidget):
+    """A strip above a table that keeps each widget lined up with the left edge of its column,
+    whatever the window width or column sizes. An optional widget sits at the right end."""
+
+    def __init__(self, table, widgets, right=None):
+        super().__init__()
+        self.table, self.widgets, self.right = table, dict(widgets), right
+        for w in list(self.widgets.values()) + ([right] if right else []):
+            w.setParent(self)
+        height = max(w.sizeHint().height() for w in list(self.widgets.values()) + ([right] if right else []))
+        self.setFixedHeight(height + 2)
+        header = table.horizontalHeader()
+        header.sectionResized.connect(lambda *_: self._place())
+        header.geometriesChanged.connect(self._place)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._place()
+
+    def _place(self):
+        header = self.table.horizontalHeader()
+        origin = self.table.viewport().mapTo(self.table, QPoint(0, 0)).x() + self.table.x() - self.x()
+        right_edge = self.width()
+        if self.right is not None:
+            hint = self.right.sizeHint()
+            self.right.setGeometry(self.width() - hint.width(), 1, hint.width(), hint.height())
+            right_edge = self.width() - hint.width() - 8
+        placed = [(max(0, origin + header.sectionViewportPosition(col)), w) for col, w in sorted(self.widgets.items())]
+        for i, (x, w) in enumerate(placed):
+            limit = placed[i + 1][0] - 8 if i + 1 < len(placed) else right_edge
+            hint = w.sizeHint()
+            width = min(hint.width(), max(0, limit - x))   # never cover the neighbour
+            w.setGeometry(x, 1, width, hint.height())
+            w.setVisible(width >= hint.width() * 2 // 3)
 
 
 class FolderList(QWidget):

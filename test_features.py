@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from photodup import actions, cli, db, fsutil, plan, queries, settings
-from photodup.folders import folder_overlaps
+from photodup.folders import folder_overlaps, folder_removal, remove_empty_folders
 from photodup.imaging import jpeg_pixel_key, png_pixel_key
 from photodup.importcheck import copy_missing, import_check
 from photodup.scan import scan
@@ -253,6 +253,43 @@ class FolderAndImportTests(Base):
             o = {(Path(x.folder).name, Path(x.other).name): x for x in folder_overlaps(con, sid)}
         self.assertEqual(o[('Backup', 'Photos')].percent, 100.0)
         self.assertEqual(o[('Photos', 'Backup')].percent, 75.0)
+
+    def test_remove_folder_keeps_files_without_copies(self):
+        for i in range(3):
+            self.write(f'Photos/{i}.jpg', f'p{i}'.encode())
+            self.write(f'Backup/{i}.jpg', f'p{i}'.encode())
+            self.write(f'Backup/sub/{i}.jpg', f'p{i}'.encode())   # subfolder: a row of its own
+        self.write('Old/0.jpg', b'p0')
+        self.write('Old/unique.jpg', b'unique')
+        sid = self.scan()
+        photos, backup, old = (str(self.root / n) for n in ('Photos', 'Backup', 'Old'))
+        with db.connect(self.db) as con:
+            items, left = folder_removal(con, sid, [(backup, photos), (old, photos)])
+        targets = {i for _, _, t in items for i in t}
+        with db.connect(self.db) as con:
+            paths = {r[0]: r[1] for r in con.execute('SELECT id, path FROM files WHERE scan_id=?', (sid,))}
+        self.assertEqual(sorted(os.path.relpath(paths[i], self.root) for i in targets),
+                         sorted([os.path.join('Backup', f'{i}.jpg') for i in range(3)] + [os.path.join('Old', '0.jpg')]))
+        self.assertEqual(left, {backup: 0, old: 1})
+        for _, keeper, _ in items:
+            self.assertEqual(os.path.dirname(paths[keeper]), photos)
+        r = actions.apply_plan(self.db, sid, items, action='quarantine', quarantine_dir=str(self.base / 'q'))
+        self.assertEqual((r['moved'], r['failed']), (4, 0))
+        self.assertEqual(remove_empty_folders([backup, old]), [])          # Backup still holds "sub"
+        self.assertTrue((self.root / 'Old/unique.jpg').exists())
+        self.assertTrue(all((self.root / f'Photos/{i}.jpg').exists() for i in range(3)))
+        os.rename(self.root / 'Backup/sub', self.base / 'sub')
+        self.assertEqual(remove_empty_folders([backup]), [backup])
+        self.assertFalse(os.path.exists(backup))
+
+    def test_remove_both_ways_never_removes_every_copy(self):
+        self.write('A/x.jpg', b'same')
+        self.write('B/x.jpg', b'same')
+        sid = self.scan()
+        a, b = str(self.root / 'A'), str(self.root / 'B')
+        with db.connect(self.db) as con:
+            items, _ = folder_removal(con, sid, [(a, b), (b, a)])
+        self.assertEqual(items, [])
 
     def test_import_check_and_copy(self):
         self.write('2024/a.jpg', b'archived')

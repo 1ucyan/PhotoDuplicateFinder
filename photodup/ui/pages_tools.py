@@ -12,8 +12,8 @@ from ..fsutil import QUARANTINE_NAME
 from ..importcheck import copy_missing, import_check
 from ..similar import find_similar
 from .pages_main import Page, action_combo, result_text
-from .widgets import (FolderList, LightTable, PathPicker, PhotoCard, ask, button, count, date_of, error, hrow, human,
-                      info, label, panel, reveal)
+from .widgets import (FolderList, LightTable, PathPicker, PhotoCard, ask, button, confirm_removal, count, date_of,
+                      error, hrow, human, info, label, panel, reveal)
 
 
 def _table(headers, stretch=()):
@@ -145,10 +145,11 @@ class SimilarPage(Page):
         if not keeper or not marked:
             return
         action = self.action.currentData()
-        if not ask(self, 'Подтвердите', f"{actions.ACTIONS[action]}: {count(len(marked), 'снимок', 'снимка', 'снимков')}, "
-                                        f"{human(sum(c.data['size'] for c in marked))}.\n\nЭто не точные копии: "
-                                        f"проверьте, что вам не нужны именно эти версии.\n\nОстанется:\n{keeper.path}",
-                   actions.ACTIONS[action], True):
+        if not confirm_removal(self.ctx, self, 'Подтвердите',
+                               f"{actions.ACTIONS[action]}: {count(len(marked), 'снимок', 'снимка', 'снимков')}, "
+                               f"{human(sum(c.data['size'] for c in marked))}.\n\nЭто не точные копии: "
+                               f"проверьте, что вам не нужны именно эти версии.\n\nОстанется:\n{keeper.path}",
+                               actions.ACTIONS[action]):
             return
         ctx, cfg = self.ctx, self.ctx.cfg
         entries = [{k: c.data[k] for k in ('path', 'size', 'mtime_ns', 'ino')} for c in marked]
@@ -381,6 +382,12 @@ class SettingsPage(Page):
         self.companions.setChecked(cfg['companions'])
         self.companions.toggled.connect(lambda v: ctx.save(companions=v))
         lay.addWidget(self.companions)
+        self.no_confirm = QCheckBox('Не требовать подтверждения удаления фото и папок')
+        self.no_confirm.setToolTip('Кнопки «Убрать…», «Применить план» и «Удалить папку» сразу выполняют действие, '
+                                   'без вопроса. Побайтовая проверка копий перед операцией остаётся.')
+        self.no_confirm.setChecked(cfg['no_confirm'])
+        self.no_confirm.toggled.connect(lambda v: ctx.save(no_confirm=v))
+        lay.addWidget(self.no_confirm)
         self.root.addWidget(box)
 
         box, lay = panel(spacing=10)

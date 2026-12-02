@@ -8,8 +8,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QHeaderV
 
 from .. import actions, queries
 from ..scan import scan
-from .widgets import (FolderList, LightTable, PhotoCard, ask, button, copy_text, count, date_of, error, hrow, human,
-                      info, label, open_file, panel, reveal)
+from .widgets import (FolderList, LightTable, PhotoCard, button, confirm_removal, copy_text, count, date_of,
+                      error, hrow, human, info, label, open_file, panel, reveal)
 
 ACTION_ITEMS = list(actions.ACTIONS.items())
 
@@ -137,9 +137,18 @@ class ScanPage(Page):
         self.root.addWidget(self.errors_title)
         self.root.addWidget(self.errors, 1)
         self.root.addWidget(self.errors_hint)
+        # Without errors the free height goes to this spacer, not to the panels above it
+        # ("Где искать" used to stretch to the bottom of the window).
+        self.root.addStretch(1)
+        self._tail = self.root.count() - 1
         ctx.scan_changed.connect(self.refresh)
         ctx.data_changed.connect(self.refresh)
         self.refresh()
+
+    def _show_errors(self, visible):
+        for w in (self.errors_title, self.errors, self.errors_hint):
+            w.setVisible(visible)
+        self.root.setStretch(self._tail, 0 if visible else 1)
 
     # --- errors list: context menu and copying --------------------------------------------------
 
@@ -235,8 +244,7 @@ class ScanPage(Page):
                 self.metrics.setText('')
                 self.open_btn.hide()
                 self.errors.setRowCount(0)
-                for w in (self.errors_title, self.errors, self.errors_hint):
-                    w.hide()
+                self._show_errors(False)
                 return
             self.history.setCurrentIndex(max(0, self.history.findData(sid)))
             s = queries.summary(con, sid)
@@ -271,8 +279,7 @@ class ScanPage(Page):
                     item.setToolTip(v or '')
                 self.errors.setItem(i, j, item)
         self.errors_title.setText(f'Ошибки и пропуски: {len(errors)}')
-        for w in (self.errors_title, self.errors, self.errors_hint):
-            w.setVisible(bool(errors))
+        self._show_errors(bool(errors))
 
 
 # --- groups --------------------------------------------------------------------------------
@@ -377,17 +384,18 @@ class GroupsPage(Page):
         rl = QVBoxLayout(right)
         rl.setContentsMargins(16, 0, 0, 0)
         rl.setSpacing(10)
-        self.group_title = label('', 'H2')
-        self.group_meta = label('', 'Muted', wrap=True)
-        rl.addWidget(self.group_title)
-        rl.addWidget(self.group_meta)
-        self.table_view = LightTable('Выберите группу слева.')
-        rl.addWidget(self.table_view, 1)
+        # Buttons on top, above the previews; under them one line about the group.
         self.action = action_combo(ctx)
         self.remove_marked = button('Убрать отмеченные', lambda: self.remove(False), 'Danger')
         self.remove_all = button('Убрать все копии', lambda: self.remove(True))
         self.marked_label = label('', 'Muted')
-        rl.addWidget(hrow(self.marked_label, None, self.action, self.remove_all, self.remove_marked))
+        rl.addWidget(hrow(self.action, self.remove_all, self.remove_marked, None, self.marked_label))
+        self.group_title = label('', 'CardName')
+        self.group_meta = label('', 'Muted')
+        self.group_meta.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        rl.addWidget(hrow(self.group_title, self.group_meta, None, spacing=14))
+        self.table_view = LightTable('Выберите группу слева.')
+        rl.addWidget(self.table_view, 1)
         split.addWidget(right)
         split.setStretchFactor(0, 2)
         split.setStretchFactor(1, 5)
@@ -475,9 +483,10 @@ class GroupsPage(Page):
             return
         action = self.action.currentData()
         size = sum(c.data['size'] for c in targets)
-        if not ask(self, 'Подтвердите', f"{actions.ACTIONS[action]}: {count(len(targets), 'копия', 'копии', 'копий')}, "
-                                        f"{human(size)}.\n\nОстанется:\n{keeper.path}\n\nПеред операцией каждая копия "
-                                        "будет заново сверена с оставляемым файлом.", actions.ACTIONS[action], True):
+        if not confirm_removal(self.ctx, self, 'Подтвердите',
+                               f"{actions.ACTIONS[action]}: {count(len(targets), 'копия', 'копии', 'копий')}, "
+                               f"{human(size)}.\n\nОстанется:\n{keeper.path}\n\nПеред операцией каждая копия "
+                               "будет заново сверена с оставляемым файлом.", actions.ACTIONS[action]):
             return
         ctx, sid, gid = self.ctx, self.ctx.sid, self.gid
         ids, keeper_id, cfg = [c.data['id'] for c in targets], keeper.data['id'], ctx.cfg
