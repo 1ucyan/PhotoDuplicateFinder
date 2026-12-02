@@ -108,6 +108,25 @@ QMenu { background: $surface; border: 1px solid $line; padding: 4px; }
 QMenu::item { padding: 6px 18px; border-radius: 5px; }
 QMenu::item:selected { background: $accent_soft; color: $text; }
 QMessageBox QLabel { background: transparent; }
+
+QDialog { background: $bg; }
+QDialog QLabel { background: transparent; }
+QLabel#DialogMark { background: $accent; color: $on_accent; border-radius: 15px; font-weight: 700; font-size: 11pt;
+    min-width: 30px; max-width: 30px; min-height: 30px; max-height: 30px; }
+QLabel#DialogMark[kind="warn"] { background: $danger; color: $surface; }
+QLabel#DialogText { font-size: 10.5pt; }
+
+QToolButton#Corner { background: transparent; border: 1px solid transparent; border-radius: 7px;
+    padding: 3px 8px; color: $muted; font-size: 11pt; }
+QToolButton#Corner:hover { background: $surface; border-color: $line; color: $text; }
+QToolButton#Corner:pressed { background: $sunken; }
+QToolButton#Corner::menu-indicator { image: none; width: 0px; }
+
+QListWidget#HelpToc { background: transparent; border: none; outline: 0; }
+QListWidget#HelpToc::item { padding: 6px 10px; border-radius: 6px; color: $muted; }
+QListWidget#HelpToc::item:hover { color: $text; }
+QListWidget#HelpToc::item:selected { background: $surface; color: $text; border: 1px solid $line; }
+QTextBrowser#Help { background: $surface; border: 1px solid $line; border-radius: 10px; }
 ''')
 
 
@@ -126,8 +145,22 @@ def tokens(mode):
     return DARK if is_dark(mode) else LIGHT
 
 
+def _set_color_scheme(mode):
+    """Tell Qt (and through it Windows) which scheme the app uses, so native parts follow it:
+    window title bars, system dialogs. 'system' hands the choice back to Windows."""
+    try:
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QGuiApplication
+        hints = QGuiApplication.styleHints()
+        scheme = {'light': Qt.ColorScheme.Light, 'dark': Qt.ColorScheme.Dark}.get(mode, Qt.ColorScheme.Unknown)
+        hints.setColorScheme(scheme)        # Qt 6.8+
+    except Exception:
+        pass
+
+
 def apply(app, mode):
     from PySide6.QtGui import QColor, QFont, QPalette
+    _set_color_scheme(mode)                 # before tokens(): 'system' must read the real Windows value
     t = tokens(mode)
     font = QFont()
     font.setFamilies(FONT_FAMILIES)

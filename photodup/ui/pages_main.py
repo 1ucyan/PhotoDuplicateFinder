@@ -2,14 +2,14 @@
 import os
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer
-from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QHeaderView, QLineEdit,
+from PySide6.QtGui import QAction, QKeySequence, QShortcut
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QHeaderView, QLineEdit, QMenu,
                                QSplitter, QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .. import actions, queries
 from ..scan import scan
-from .widgets import (FolderList, LightTable, PhotoCard, ask, button, count, date_of, error, hrow, human, info,
-                      label, panel)
+from .widgets import (FolderList, LightTable, PhotoCard, ask, button, copy_text, count, date_of, error, hrow, human,
+                      info, label, open_file, panel, reveal)
 
 ACTION_ITEMS = list(actions.ACTIONS.items())
 
@@ -124,11 +124,72 @@ class ScanPage(Page):
         self.errors.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.errors.verticalHeader().hide()
         self.errors.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.errors.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.errors.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.errors.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.errors.customContextMenuRequested.connect(self._errors_menu)
+        self.errors.itemDoubleClicked.connect(lambda item: self._reveal(self._error_rows([item.row()])[0][1]))
+        copy_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Copy), self.errors)
+        copy_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        copy_shortcut.activated.connect(lambda: self._copy_rows(self._selected_error_rows()))
+        self.errors_hint = label('Правая кнопка мыши: показать файл в папке или скопировать текст ошибки. '
+                                 'Ctrl+C копирует выделенные строки.', 'Hint', wrap=True)
         self.root.addWidget(self.errors_title)
         self.root.addWidget(self.errors, 1)
+        self.root.addWidget(self.errors_hint)
         ctx.scan_changed.connect(self.refresh)
         ctx.data_changed.connect(self.refresh)
         self.refresh()
+
+    # --- errors list: context menu and copying --------------------------------------------------
+
+    def _error_rows(self, rows):
+        out = []
+        for i in rows:
+            cells = [self.errors.item(i, j) for j in range(3)]
+            out.append(tuple(c.text() if c else '' for c in cells))
+        return out
+
+    def _selected_error_rows(self):
+        return self._error_rows(sorted({ix.row() for ix in self.errors.selectionModel().selectedRows()}))
+
+    def _copy_rows(self, rows):
+        if rows:
+            copy_text('\n'.join('\t'.join(r) for r in rows))
+
+    def _reveal(self, path):
+        if path and os.path.lexists(path):
+            reveal(path)
+        else:
+            info(self, 'Файла нет', f'Файл или папка больше не существует:\n{path}')
+
+    def _errors_menu(self, pos):
+        item = self.errors.itemAt(pos)
+        if item is None:
+            return
+        if not self.errors.item(item.row(), 0).isSelected():
+            self.errors.selectRow(item.row())
+        rows = self._selected_error_rows()
+        stage, path, message = self._error_rows([item.row()])[0]
+        exists = bool(path) and os.path.lexists(path)
+        menu = QMenu(self)
+
+        def act(text, slot, enabled=True):
+            a = QAction(text, menu)
+            a.triggered.connect(slot)
+            a.setEnabled(enabled)
+            menu.addAction(a)
+        act('Показать в папке', lambda: self._reveal(path), exists)
+        act('Открыть', lambda: open_file(path), exists and os.path.isfile(path))
+        menu.addSeparator()
+        n = f' ({len(rows)})' if len(rows) > 1 else ''
+        act('Копировать текст ошибки' + n, lambda: copy_text('\n'.join(r[2] for r in rows)))
+        act('Копировать путь' + n, lambda: copy_text('\n'.join(r[1] for r in rows)))
+        act('Копировать строку целиком' + n, lambda: self._copy_rows(rows))
+        menu.addSeparator()
+        act(f'Копировать все ошибки ({self.errors.rowCount()})',
+            lambda: self._copy_rows(self._error_rows(range(self.errors.rowCount()))))
+        menu.exec(self.errors.viewport().mapToGlobal(pos))
 
     def run(self):
         roots = self.folders.folders()
@@ -174,8 +235,8 @@ class ScanPage(Page):
                 self.metrics.setText('')
                 self.open_btn.hide()
                 self.errors.setRowCount(0)
-                self.errors_title.hide()
-                self.errors.hide()
+                for w in (self.errors_title, self.errors, self.errors_hint):
+                    w.hide()
                 return
             self.history.setCurrentIndex(max(0, self.history.findData(sid)))
             s = queries.summary(con, sid)
@@ -205,10 +266,13 @@ class ScanPage(Page):
         stages = {'index': 'Обход', 'hash': 'Чтение', 'compare': 'Сверка', 'recheck': 'Проверка', 'scan': 'Поиск'}
         for i, r in enumerate(errors):
             for j, v in enumerate((stages.get(r['stage'], r['stage']), r['path'], r['message'])):
-                self.errors.setItem(i, j, QTableWidgetItem(v))
+                item = QTableWidgetItem(v or '')
+                if j:
+                    item.setToolTip(v or '')
+                self.errors.setItem(i, j, item)
         self.errors_title.setText(f'Ошибки и пропуски: {len(errors)}')
-        self.errors_title.setVisible(bool(errors))
-        self.errors.setVisible(bool(errors))
+        for w in (self.errors_title, self.errors, self.errors_hint):
+            w.setVisible(bool(errors))
 
 
 # --- groups --------------------------------------------------------------------------------

@@ -9,8 +9,8 @@ from datetime import datetime
 
 from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QAction, QFontMetrics, QImage, QPixmap
-from PySide6.QtWidgets import (QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QMenu,
-                               QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
+from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
+                               QListWidget, QMenu, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
                                QWidget)
 
 from .. import db as dbmod, settings
@@ -111,24 +111,75 @@ def set_role(widget, role):
         child.style().polish(child)
 
 
+class MessageDialog(QDialog):
+    """A message in the application's own look.
+
+    QMessageBox is drawn partly by Windows: with the dark theme its text came out light on a light
+    background. This dialog is styled entirely by the application stylesheet.
+    kind: 'info', 'question' or 'warn'. With `yes`, it asks and offers Cancel.
+    """
+
+    MARKS = {'info': 'i', 'question': '?', 'warn': '!'}
+
+    def __init__(self, parent, title, text, kind='info', yes=None, danger=False):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setModal(True)
+        self.setMinimumWidth(440)
+        self.setMaximumWidth(720)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 22, 24, 18)
+        outer.setSpacing(18)
+        top = QHBoxLayout()
+        top.setSpacing(14)
+        mark = QLabel(self.MARKS.get(kind, 'i'))
+        mark.setObjectName('DialogMark')
+        mark.setProperty('kind', kind)
+        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        top.addWidget(mark, 0, Qt.AlignmentFlag.AlignTop)
+        texts = QVBoxLayout()
+        texts.setSpacing(6)
+        texts.addWidget(label(title, 'H2'))
+        body = label(text, 'DialogText', wrap=True)
+        body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse
+                                     | Qt.TextInteractionFlag.TextSelectableByKeyboard)
+        body.setMinimumWidth(340)
+        texts.addWidget(body)
+        top.addLayout(texts, 1)
+        outer.addLayout(top)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        if yes:
+            cancel = button('Отмена', self.reject)
+            ok = button(yes, self.accept, 'Danger' if danger else 'Primary')
+            row.addWidget(cancel)
+            row.addWidget(ok)
+            # A destructive question defaults to Cancel: Enter alone must not remove files.
+            (cancel if danger else ok).setDefault(True)
+            (cancel if danger else ok).setFocus()
+        else:
+            ok = button('OK', self.accept, 'Primary')
+            row.addWidget(ok)
+            ok.setDefault(True)
+            ok.setFocus()
+        outer.addLayout(row)
+
+
 def ask(parent, title, text, yes='Продолжить', danger=False):
-    box = QMessageBox(parent)
-    box.setWindowTitle(title)
-    box.setText(text)
-    box.setIcon(QMessageBox.Icon.Warning if danger else QMessageBox.Icon.Question)
-    ok = box.addButton(yes, QMessageBox.ButtonRole.AcceptRole)
-    cancel = box.addButton('Отмена', QMessageBox.ButtonRole.RejectRole)
-    box.setDefaultButton(cancel)
-    box.exec()
-    return box.clickedButton() is ok
+    dialog = MessageDialog(parent, title, text, 'warn' if danger else 'question', yes=yes, danger=danger)
+    return dialog.exec() == QDialog.DialogCode.Accepted
 
 
 def info(parent, title, text):
-    QMessageBox.information(parent, title, text)
+    MessageDialog(parent, title, text, 'info').exec()
 
 
-def error(parent, text):
-    QMessageBox.warning(parent, 'Не получилось', text)
+def error(parent, text, title='Не получилось'):
+    MessageDialog(parent, title, text, 'warn').exec()
+
+
+def copy_text(text):
+    QApplication.clipboard().setText(text)
 
 
 # --- application context and background tasks ----------------------------------------------

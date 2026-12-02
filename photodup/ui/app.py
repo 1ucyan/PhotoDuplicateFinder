@@ -8,11 +8,17 @@ DATA_DIR = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'PhotoDuplic
 DB_PATH = DATA_DIR / 'results.sqlite3'
 
 
+THEMES = (('system', 'Как в Windows', '◐'), ('light', 'Светлое', '☀'), ('dark', 'Тёмное', '☾'))
+
+
 def _window_class():
-    from PySide6.QtWidgets import (QFrame, QHBoxLayout, QListWidget, QListWidgetItem, QMainWindow, QStackedWidget,
-                                   QVBoxLayout, QWidget)
+    from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
+    from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QListWidget, QListWidgetItem, QMainWindow,
+                                   QMenu, QStackedWidget, QToolButton, QVBoxLayout, QWidget)
 
     from .. import __version__
+    from . import theme
+    from .help import HelpDialog
     from .pages_clean import FoldersPage, PlanPage
     from .pages_main import GroupsPage, ScanPage
     from .pages_tools import ImportPage, JournalPage, SettingsPage, SimilarPage
@@ -25,6 +31,7 @@ def _window_class():
             self.resize(1360, 860)
             self.setMinimumSize(1040, 680)
             self.ctx = Context(db)
+            self._applied_theme = self.ctx.cfg['theme']   # main() applied it before creating the window
             self.loader = ThumbLoader()
             self._close_when_idle = False
 
@@ -42,7 +49,7 @@ def _window_class():
             self.navlist = QListWidget()
             self.navlist.setObjectName('Nav')
             sl.addWidget(self.navlist, 1)
-            sl.addWidget(label(f'Версия {__version__}', 'Version'))
+            sl.addWidget(self._corner())
             outer.addWidget(side)
 
             body = QWidget()
@@ -65,6 +72,85 @@ def _window_class():
             self.navlist.currentRowChanged.connect(self._switch)
             self.navlist.setCurrentRow(0)
             self.ctx.busy_changed.connect(self._idle_check)
+            self.ctx.settings_changed.connect(self._sync_theme)
+            self.help_dialog = None
+            QShortcut(QKeySequence(QKeySequence.StandardKey.HelpContents), self).activated.connect(self.show_help)
+            try:  # follow Windows when the theme is "as in Windows"
+                QApplication.styleHints().colorSchemeChanged.connect(self._system_scheme_changed)
+            except (AttributeError, RuntimeError):
+                pass
+
+        # --- bottom-left corner: version, theme, help ----------------------------------------
+
+        def _corner(self):
+            box = QWidget()
+            row = QHBoxLayout(box)
+            row.setContentsMargins(0, 4, 10, 8)
+            row.setSpacing(2)
+            row.addWidget(label(f'Версия {__version__}', 'Version'), 1)
+            self.theme_btn = QToolButton()
+            self.theme_btn.setObjectName('Corner')
+            self.theme_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+            menu = QMenu(self.theme_btn)
+            group = QActionGroup(menu)
+            self.theme_actions = {}
+            for key, title, _ in THEMES:
+                act = QAction(title, menu)
+                act.setCheckable(True)
+                act.triggered.connect(lambda _checked=False, k=key: self.set_theme(k))
+                group.addAction(act)
+                menu.addAction(act)
+                self.theme_actions[key] = act
+            self.theme_btn.setMenu(menu)
+            row.addWidget(self.theme_btn)
+            self.help_btn = QToolButton()
+            self.help_btn.setObjectName('Corner')
+            self.help_btn.setText('?')
+            self.help_btn.setToolTip('Справка (F1)')
+            self.help_btn.clicked.connect(self.show_help)
+            row.addWidget(self.help_btn)
+            self._sync_theme()
+            return box
+
+        def set_theme(self, mode):
+            """The corner menu and the settings page only save the choice; _sync_theme applies it."""
+            if mode != self.ctx.cfg['theme']:
+                self.ctx.save(theme=mode)
+
+        def _apply_theme(self, mode):
+            self._applied_theme = mode
+            theme.apply(QApplication.instance(), mode)
+            if self.help_dialog is not None:
+                self.help_dialog.set_theme(mode)
+
+        def _sync_theme(self):
+            mode = self.ctx.cfg['theme']
+            title, mark = next(((t, m) for k, t, m in THEMES if k == mode), (THEMES[0][1], THEMES[0][2]))
+            self.theme_btn.setText(mark)
+            self.theme_btn.setToolTip(f'Оформление: {title.lower()}')
+            if mode in self.theme_actions:
+                self.theme_actions[mode].setChecked(True)
+            if mode != getattr(self, '_applied_theme', mode):
+                self._apply_theme(mode)
+
+        def _system_scheme_changed(self, *_):
+            # Windows switched light/dark. Applying 'system' again re-reads it; the guard stops the
+            # signal that theme.apply itself may cause from looping.
+            if self.ctx.cfg['theme'] == 'system' and not getattr(self, '_in_scheme_change', False):
+                self._in_scheme_change = True
+                try:
+                    self._apply_theme('system')
+                finally:
+                    self._in_scheme_change = False
+
+        def show_help(self, section=None):
+            if self.help_dialog is None:
+                self.help_dialog = HelpDialog(self, self.ctx.cfg['theme'])
+            if isinstance(section, str):
+                self.help_dialog.show_section(section)
+            self.help_dialog.show()
+            self.help_dialog.raise_()
+            self.help_dialog.activateWindow()
 
         def _switch(self, row):
             self.stack.setCurrentIndex(row)
@@ -108,11 +194,24 @@ def _install_crash_log(show_dialog=True):
             sys.stderr.write(text)
         if show_dialog:
             try:
-                from PySide6.QtWidgets import QMessageBox
-                QMessageBox.critical(None, 'Ошибка программы', f'{value}\n\nПодробности записаны в {log}')
+                from .widgets import MessageDialog
+                MessageDialog(None, 'Ошибка программы', f'{value}\n\nПодробности записаны в {log}', 'warn').exec()
             except Exception:
                 pass
     sys.excepthook = hook
+
+
+def _set_app_id():
+    """Run from source, the process is python.exe, and Windows would group the window under Python's
+    icon on the taskbar. An explicit AppUserModelID gives it its own entry with the window icon.
+    The built exe does not need it: Windows takes the icon from the exe itself."""
+    if sys.platform != 'win32' or getattr(sys, 'frozen', False):
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('PhotoDuplicateFinder.App')
+    except Exception:
+        pass
 
 
 def main(argv=None):
@@ -132,8 +231,11 @@ def main(argv=None):
     from PySide6.QtWidgets import QApplication
     from .. import db as dbmod, settings
     from . import theme
+    _set_app_id()
     app = QApplication(sys.argv[:1])
     app.setApplicationName('Дубликаты фото')
+    from .icon import app_icon
+    app.setWindowIcon(app_icon())
     with dbmod.connect(DB_PATH) as con:
         mode = settings.load(con)['theme']
     theme.apply(app, mode)
@@ -155,11 +257,16 @@ def smoke():
     from PySide6.QtWidgets import QApplication, QMessageBox
     QMessageBox.information = lambda *a, **k: QMessageBox.StandardButton.Ok
     QMessageBox.warning = lambda *a, **k: QMessageBox.StandardButton.Ok
-    from . import widgets
-    widgets.ask = lambda *a, **k: True
+    shown = []
+    patches = {'ask': lambda *a, **k: True,
+               'info': lambda *a, **k: shown.append(a[1:]),
+               'error': lambda *a, **k: shown.append(a[1:])}
     import importlib
-    for mod in ('pages_main', 'pages_clean', 'pages_tools', 'app'):
-        setattr(importlib.import_module(f'{__package__}.{mod}'), 'ask', lambda *a, **k: True)
+    for mod in ('widgets', 'pages_main', 'pages_clean', 'pages_tools', 'app'):
+        module = importlib.import_module(f'{__package__}.{mod}')
+        for name, fake in patches.items():
+            if hasattr(module, name):
+                setattr(module, name, fake)
 
     app = QApplication.instance() or QApplication(['smoke'])
     try:
@@ -228,6 +335,11 @@ def _smoke_steps(app, errors):
         if hashlib.sha256(b'x').hexdigest()[:8] != '2d711642' or len(hashlib.blake2b(b'x').digest()) != 64:
             errors.append('hashlib: unexpected digest')
         theme.apply(app, 'light')
+        from .icon import app_icon
+        icon = app_icon()
+        if icon.isNull() or icon.pixmap(16, 16).isNull():
+            errors.append('app icon is empty')
+        app.setWindowIcon(icon)
         window = _window_class()(db)
         window.show()
 
@@ -262,6 +374,39 @@ def _smoke_steps(app, errors):
         imp.archive.set_folders([str(root / 'Archive')])
         imp.check()
         wait_idle()
+        # themed message dialog: build and close without waiting for a click
+        from .widgets import MessageDialog
+        for kind, yes in (('info', None), ('question', 'Продолжить'), ('warn', 'Убрать')):
+            dlg = MessageDialog(window, 'Проверка', 'Текст сообщения', kind, yes=yes, danger=kind == 'warn')
+            dlg.show()
+            pump(50)
+            dlg.reject()
+        # errors list: context-menu helpers and copying
+        scan_page = window.nav('scan')
+        scan_page.errors.setRowCount(1)
+        from PySide6.QtWidgets import QTableWidgetItem
+        for j, v in enumerate(('Чтение', str(root / 'Archive' / 'a.jpg'), 'проверка')):
+            scan_page.errors.setItem(0, j, QTableWidgetItem(v))
+        row = scan_page._error_rows([0])
+        if row != [('Чтение', str(root / 'Archive' / 'a.jpg'), 'проверка')]:
+            errors.append(f'errors list rows read back wrong: {row}')
+        scan_page._copy_rows(row)   # the clipboard itself is not checked: a build server may have none
+        # help window and the corner theme switch
+        window.show_help('plan')
+        pump()
+        if not window.help_dialog.isVisible() or 'Пакетная очистка' not in window.help_dialog.text.toPlainText():
+            errors.append('help window did not open')
+        window.help_dialog.search.setText('карантин')
+        window.help_dialog.find_next()
+        for mode in ('dark', 'light', 'system'):
+            window.set_theme(mode)
+            pump(100)
+            if window._applied_theme != mode or window.ctx.cfg['theme'] != mode:
+                errors.append(f'theme switch to {mode} failed')
+        settings_page = window.nav('settings')
+        if settings_page.theme.currentData() != 'system':
+            errors.append('settings page theme selector out of step')
+        window.help_dialog.close()
         theme.apply(app, 'dark')
         pump()
         window.close()

@@ -2,7 +2,7 @@
 import os
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QHeaderView, QListWidget,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QHeaderView, QListWidget,
                                QListWidgetItem, QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
@@ -11,7 +11,6 @@ from ..db import connect, exclusive_operation, prune_history, vacuum
 from ..fsutil import QUARANTINE_NAME
 from ..importcheck import copy_missing, import_check
 from ..similar import find_similar
-from . import theme
 from .pages_main import Page, action_combo, result_text
 from .widgets import (FolderList, LightTable, PathPicker, PhotoCard, ask, button, count, date_of, error, hrow, human,
                       info, label, panel, reveal)
@@ -393,6 +392,7 @@ class SettingsPage(Page):
         self.root.addWidget(box)
         self.root.addStretch(1)
         self.busy_widgets += [self.compact_btn]
+        ctx.settings_changed.connect(self._settings_changed)
 
     def _row(self, title, widget):
         w = QWidget()
@@ -408,9 +408,15 @@ class SettingsPage(Page):
         self.db_size.setText(f'Размер: {human(queries.database_size(self.ctx.db))}. Расположение: {self.ctx.db}')
 
     def _theme(self):
-        mode = self.theme.currentData()
-        self.ctx.save(theme=mode)
-        theme.apply(QApplication.instance(), mode)
+        # The main window applies the theme when settings change (it also keeps its corner menu in step).
+        self.ctx.save(theme=self.theme.currentData())
+
+    def _settings_changed(self):
+        i = self.theme.findData(self.ctx.cfg['theme'])
+        if i >= 0 and i != self.theme.currentIndex():
+            self.theme.blockSignals(True)
+            self.theme.setCurrentIndex(i)
+            self.theme.blockSignals(False)
 
     def compact(self):
         db, keep = self.ctx.db, self.ctx.cfg['keep_scans']
