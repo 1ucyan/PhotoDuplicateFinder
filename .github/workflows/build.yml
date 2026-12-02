@@ -27,7 +27,12 @@ jobs:
 
       - name: Find the sources
         run: |
-          if (Test-Path app.py) { $src = '.' }
+          if (Test-Path app.py) {
+            $src = '.'
+            if (Get-ChildItem -File -Filter 'PhotoDuplicateFinder*.zip') {
+              Write-Output '::warning::The repository holds both the project files and a source zip. The files are built; the zip is ignored. Delete the zip, or delete the files to build from the zip.'
+            }
+          }
           else {
             $zip = Get-ChildItem -File -Filter 'PhotoDuplicateFinder*.zip' | Sort-Object LastWriteTime | Select-Object -Last 1
             if (-not $zip) { Write-Error 'Neither app.py nor PhotoDuplicateFinder*.zip found in the repository'; exit 1 }
