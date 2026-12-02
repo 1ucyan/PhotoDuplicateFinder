@@ -4,7 +4,8 @@ import os
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QHeaderView, QLineEdit, QMenu,
-                               QSplitter, QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+                               QSizePolicy, QSplitter, QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout,
+                               QWidget)
 
 from .. import actions, queries
 from ..scan import scan
@@ -102,6 +103,7 @@ class ScanPage(Page):
             lay.addWidget(cb)
         self.start = button('Найти дубликаты', self.run, 'Primary')
         lay.addWidget(hrow(self.start, None))
+        self._no_stretch(box)
         self.root.addWidget(box)
         self.busy_widgets += [self.start, self.folders, self.video, self.cache, self.prefilter]
 
@@ -116,6 +118,7 @@ class ScanPage(Page):
         self.history.setMinimumWidth(300)
         self.history.activated.connect(self._pick_history)
         lay.addWidget(hrow(self.open_btn, None, label('Предыдущие поиски', 'Muted'), self.history))
+        self._no_stretch(box)
         self.root.addWidget(box)
 
         self.errors_title = label('Ошибки и пропуски', 'H2')
@@ -144,6 +147,12 @@ class ScanPage(Page):
         ctx.scan_changed.connect(self.refresh)
         ctx.data_changed.connect(self.refresh)
         self.refresh()
+
+    @staticmethod
+    def _no_stretch(box):
+        # On a tall window the panels used to share the free height, spreading the folder list,
+        # its buttons and the checkboxes far apart. A panel is never taller than its content.
+        box.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
 
     def _show_errors(self, visible):
         for w in (self.errors_title, self.errors, self.errors_hint):

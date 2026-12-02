@@ -408,8 +408,16 @@ def _smoke_steps(app, errors):
             dlg.show()
             pump(50)
             dlg.reject()
-        # errors list: context-menu helpers and copying
+        # search page on a tall window: the folder panel keeps its height
         scan_page = window.nav('scan')
+        scan_page._show_errors(False)
+        window.resize(1200, 2200)
+        pump(200)
+        gap = scan_page.video.y() - (scan_page.folders.y() + scan_page.folders.height())
+        if gap > 40:
+            errors.append(f'"Где искать" stretches on a tall window: {gap}px between folders and options')
+        window.resize(1200, 800)
+        # errors list: context-menu helpers and copying
         scan_page.errors.setRowCount(1)
         from PySide6.QtWidgets import QTableWidgetItem
         for j, v in enumerate(('Чтение', str(root / 'Archive' / 'a.jpg'), 'проверка')):
