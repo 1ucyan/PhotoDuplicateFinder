@@ -444,16 +444,37 @@ def _smoke_steps(app, errors):
             errors.append(f'multi-group selection not reflected: {groups.remove_all.text()!r}')
         groups.table.clearSelection()
         groups.table.selectRow(0)
-        # column layouts: fixed number columns, one column filling the rest
+        # column layouts: every edge draggable, the table exactly as wide as its area; a window resize
+        # changes only the stretch columns, a drag moves only the dragged edge
         from PySide6.QtWidgets import QHeaderView
-        fixed, stretch = QHeaderView.ResizeMode.Fixed, QHeaderView.ResizeMode.Stretch
-        for view, want in ((groups.table, (fixed, fixed, stretch)),
-                           (window.nav('plan').tree, (QHeaderView.ResizeMode.Interactive, stretch, fixed)),
-                           (window.nav('folders').table, (QHeaderView.ResizeMode.Interactive, stretch, fixed, fixed, fixed))):
+        journal = window.nav('journal')
+        for key, view, keep in (('groups', groups.table, (0, 1)), ('plan', window.nav('plan').tree, (2,)),
+                                ('folders', window.nav('folders').table, (2, 3, 4)),
+                                ('journal', journal.batches, (0, 2, 3, 4, 5)), ('journal', journal.entries, (0, 4))):
+            window.nav(key)
+            pump(80)
             h = view.horizontalHeader() if hasattr(view, 'horizontalHeader') else view.header()
-            got = tuple(h.sectionResizeMode(c) for c in range(h.count()))
-            if got != want:
-                errors.append(f'column modes of {type(view).__name__}: {got}')
+            name = f'{key}/{type(view).__name__}'
+
+            def fits(when):
+                total = sum(h.sectionSize(c) for c in range(h.count()) if not h.isSectionHidden(c))
+                if abs(total - view.viewport().width()) > 1:
+                    errors.append(f'{name} {when}: columns {total} px, area {view.viewport().width()} px')
+            if any(h.sectionResizeMode(c) != QHeaderView.ResizeMode.Interactive for c in range(h.count())):
+                errors.append(f'{name}: a column edge cannot be dragged')
+            fits('shown')
+            before = [h.sectionSize(c) for c in keep]
+            window.resize(window.width() + 120, window.height())
+            pump(80)
+            fits('after a wider window')
+            if [h.sectionSize(c) for c in keep] != before:
+                errors.append(f'{name}: fixed columns changed with the window')
+            h.resizeSection(0, h.sectionSize(0) + 30)          # as if the first edge were dragged
+            pump(20)
+            fits('after a drag')
+            window.resize(window.width() - 120, window.height())
+            pump(80)
+            fits('after a narrower window')
         window.nav('groups')
         pump(50)
         # corner icons are drawn
