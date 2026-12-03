@@ -655,10 +655,15 @@ class _ContentHeight(QObject):
     def fit(self):
         v = self.view
         rows = sum(max(0, v.sizeHintForRow(i)) for i in range(v.count()))
-        v.setFixedHeight(rows + 2 * v.frameWidth() + 2)
+        # Border and padding come from the style sheet as well as the frame: once laid out, measure
+        # what the list loses around its rows instead of guessing it.
+        chrome = v.height() - v.viewport().height() if v.isVisible() else 2 * v.frameWidth() + 2
+        if v.height() != rows + chrome:
+            v.setFixedHeight(rows + chrome)
 
     def eventFilter(self, obj, event):
-        if event.type() in (QEvent.Type.Show, QEvent.Type.Polish, QEvent.Type.StyleChange, QEvent.Type.FontChange):
+        if event.type() in (QEvent.Type.Show, QEvent.Type.Polish, QEvent.Type.StyleChange, QEvent.Type.FontChange,
+                            QEvent.Type.Resize):
             QTimer.singleShot(0, self.fit)                   # after the new style has set the row heights
         return False
 
