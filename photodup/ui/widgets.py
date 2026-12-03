@@ -639,16 +639,86 @@ class _FirstFill(QObject):
         return False
 
 
+class _Fit(QObject):
+    """Keeps a table exactly as wide as its area, with every column edge draggable.
+
+    When the area changes, only the `grow` columns change, in proportion to their widths. When the
+    user drags an edge, the columns to the right of it give or take the difference, so only that
+    edge moves and the table still ends at the area's edge. A horizontal scroll bar appears only
+    when the columns cannot get any narrower.
+    """
+
+    def __init__(self, view, header, grow):
+        super().__init__(view)
+        self.view, self.header, self.grow, self.busy = view, header, list(grow), False
+        view.viewport().installEventFilter(self)
+        header.sectionResized.connect(self._dragged)
+
+    def _order(self):
+        h = self.header
+        return sorted((c for c in range(h.count()) if not h.isSectionHidden(c)), key=h.visualIndex)
+
+    def _give(self, columns, delta):
+        """Spread delta pixels over columns (proportionally to width), never below the minimum."""
+        h, low = self.header, self.header.minimumSectionSize()
+        for _ in range(3):                                   # columns at their minimum drop out
+            live = [c for c in columns if delta > 0 or h.sectionSize(c) > low]
+            if not live or delta == 0:
+                return delta
+            total = sum(h.sectionSize(c) for c in live) or 1
+            left = delta
+            for i, c in enumerate(live):
+                share = left if i == len(live) - 1 else round(delta * h.sectionSize(c) / total)
+                size = max(low, h.sectionSize(c) + share)
+                left -= size - h.sectionSize(c)
+                h.resizeSection(c, size)
+            delta = left
+        return delta
+
+    def fit(self):
+        if self.busy:
+            return
+        self.busy = True
+        try:
+            h, order = self.header, self._order()
+            delta = self.view.viewport().width() - sum(h.sectionSize(c) for c in order)
+            grow = [c for c in order if c in self.grow]
+            delta = self._give(grow, delta)
+            if delta < 0:                                    # still too wide: narrow the others too
+                self._give([c for c in reversed(order) if c not in self.grow], delta)
+        finally:
+            self.busy = False
+
+    def _dragged(self, column, old, new):
+        if self.busy or not self.view.isVisible():
+            return
+        self.busy = True
+        try:
+            order = self._order()
+            after = order[order.index(column) + 1:] if column in order else []
+            delta = old - new
+            for c in after:                                  # the neighbour on the right first
+                delta = self._give([c], delta)
+                if not delta:
+                    break
+        finally:
+            self.busy = False
+        self.fit()                                           # dragging the last edge, or a neighbour at its minimum
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+            self.fit()
+        return False
+
+
 def setup_columns(view, ctx, key, left=(), widths=None, fixed=(), stretch=None):
-    """Column layout of a table, restored between runs.
+    """Column layout of a table, restored between runs. Every column edge can be dragged.
 
     left: columns with paths or file names (aligned left, elided in the middle); others are centred.
     widths: starting widths by column index (110 px by default, 280 for path columns).
-    fixed: columns that keep their width; the user cannot drag them.
-    stretch: the column (or a tuple of columns, sharing it equally) that takes whatever width is left,
-             so the table always fills its area; a horizontal scroll bar appears only when even the
-             fixed columns do not fit (a very large font in a narrow window).
-    Every other column can be widened or narrowed by dragging its header edge.
+    fixed: columns that keep their width when the window changes (the user can still drag them).
+    stretch: the column (or a tuple of columns) that takes whatever width is left, so the table always
+             ends at the edge of its area; dragging an edge moves only that edge.
     """
     from .theme import scale
     header = view.horizontalHeader() if hasattr(view, 'horizontalHeader') else view.header()
@@ -656,21 +726,13 @@ def setup_columns(view, ctx, key, left=(), widths=None, fixed=(), stretch=None):
     header.setStretchLastSection(False)
     header.setMinimumSectionSize(44)
     header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
+    header.setSectionsMovable(False)
     k = max(1.0, scale())
     stretched = () if stretch is None else (stretch,) if isinstance(stretch, int) else tuple(stretch)
 
     def width(c):
         return int((widths or {}).get(c, 280 if c in left else 110) * (k if c in fixed else 1))
 
-    def modes():
-        for c in range(n):
-            if c in stretched:
-                header.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
-            elif c in fixed:
-                header.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
-                header.resizeSection(c, width(c))
-            else:
-                header.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
     for c in range(n):
         header.resizeSection(c, width(c))
     view.setItemDelegate(AlignDelegate(view, left))
@@ -680,8 +742,11 @@ def setup_columns(view, ctx, key, left=(), widths=None, fixed=(), stretch=None):
     saved = ctx.cfg.get('ui', {}).get('columns', {}).get(key)
     if saved:
         header.restoreState(QByteArray.fromBase64(saved.encode('ascii')))
-    modes()                                        # a saved state must not change which columns are fixed
-    if not saved and not stretched:
+    for c in range(n):                             # a saved state of an older version may hold other modes
+        header.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+    if stretched:
+        _Fit(view, header, stretched)
+    elif not saved:
         _FirstFill(view, header, [c for c in left if c not in fixed])
     return header
 

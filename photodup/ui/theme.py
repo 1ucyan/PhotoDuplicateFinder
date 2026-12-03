@@ -8,6 +8,7 @@ LIGHT = dict(
     surface='#FFFFFF',   # panels, cards
     sunken='#E8EAE6',    # light table under thumbnails
     line='#DCDFDA',
+    grip='#E6E8E4',      # column edges in table headers: barely there
     text='#1E2124',      # graphite
     muted='#687068',
     accent='#1F7A55',    # keeper green
@@ -22,6 +23,7 @@ DARK = dict(
     surface='#1E2021',
     sunken='#111213',
     line='#303334',
+    grip='#2A2D2E',
     text='#E6E8E4',
     muted='#99A098',
     accent='#53BF8D',
@@ -84,7 +86,9 @@ QTableView, QTreeView, QListWidget, QTreeWidget { background: $surface; alternat
     selection-background-color: $accent_soft; selection-color: $text; }
 QTableView::item, QTreeView::item { padding: 4px 6px; border: none; }
 QHeaderView { background: transparent; border: none; }
-QHeaderView::section { background: $surface; color: $muted; border: none; border-bottom: 1px solid $line; padding: 6px 8px; }
+QHeaderView::section { background: $surface; color: $muted; border: none; border-bottom: 1px solid $line;
+    border-right: 1px solid $grip; padding: 6px 8px; }
+QHeaderView::section:last, QHeaderView::section:only-one { border-right: none; }
 QTableCornerButton::section { background: $surface; border: none; }
 
 QProgressBar { background: $sunken; border: none; border-radius: 3px; max-height: 6px; min-height: 6px; }
