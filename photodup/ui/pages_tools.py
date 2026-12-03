@@ -462,8 +462,18 @@ class SettingsPage(Page):
         self.compact_btn = button('Удалить старые поиски и сжать базу', self.compact)
         lay.addWidget(hrow(self.compact_btn, button('Показать файл базы', lambda: reveal(str(ctx.db))), None))
         self.root.addWidget(box)
+
+        box, lay = panel(spacing=10)
+        lay.addWidget(label('Сброс настроек', 'H2'))
+        lay.addWidget(label('Возвращает все настройки программы к первоначальным: оформление, размер шрифта, папки '
+                            'поиска, флажки, правила пакетной очистки, действие с копиями, папку карантина, размер '
+                            'окна и ширину столбцов. Результаты поисков, кеш, журнал операций и файлы в карантине '
+                            'остаются. После сброса программа перезапустится.', 'Muted', wrap=True))
+        self.reset_btn = button('Сбросить настройки', self.reset_settings, 'Danger')
+        lay.addWidget(hrow(self.reset_btn, None))
+        self.root.addWidget(box)
         self.root.addStretch(1)
-        self.busy_widgets += [self.compact_btn]
+        self.busy_widgets += [self.compact_btn, self.reset_btn]
         ctx.settings_changed.connect(self._settings_changed)
 
     def _row(self, title, widget):
@@ -478,6 +488,19 @@ class SettingsPage(Page):
 
     def activate(self):
         self.db_size.setText(f'Размер: {human(queries.database_size(self.ctx.db))}. Расположение: {self.ctx.db}')
+
+    def reset_settings(self):
+        if self.ctx.busy:
+            return
+        # Always asked, even with «не требовать подтверждения»: that setting is about files.
+        if not ask(self, 'Сбросить настройки', 'Все настройки программы вернутся к первоначальным, программа '
+                                              'перезапустится.\n\nРезультаты поисков, кеш, журнал операций и файлы '
+                                              'в карантине не удаляются.', 'Сбросить и перезапустить', True):
+            return
+        self.ctx.reset_settings()
+        window = self.window()
+        if hasattr(window, 'restart'):
+            window.restart()
 
     def _min_size(self, *_):
         unit = self.min_unit.currentData()

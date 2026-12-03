@@ -23,7 +23,7 @@ def _window_class():
     from .pages_clean import FoldersPage, PlanPage
     from .pages_main import GroupsPage, ScanPage
     from .pages_tools import ImportPage, JournalPage, SettingsPage, SimilarPage
-    from .widgets import Context, TaskBar, ThumbLoader, ask, label, saved_layouts
+    from .widgets import Context, TaskBar, ThumbLoader, ask, info, label, saved_layouts
 
     class MainWindow(QMainWindow):
         def __init__(self, db):
@@ -36,6 +36,7 @@ def _window_class():
             self._applied_scale = self.ctx.cfg['font_scale']
             self.loader = ThumbLoader()
             self._close_when_idle = False
+            self._settings_reset = False
 
             central = QWidget()
             outer = QHBoxLayout(central)
@@ -195,8 +196,25 @@ def _window_class():
                 event.ignore()
                 return
             self.loader.new_generation()
-            self.save_layout()
+            if not self._settings_reset:            # after a reset the defaults must stay
+                self.save_layout()
             event.accept()
+
+        def restart(self):
+            """Start a fresh copy of the program and close this one (used after a settings reset)."""
+            from PySide6.QtCore import QProcess
+            self._settings_reset = True
+            if getattr(sys, 'frozen', False):
+                program, args = sys.executable, sys.argv[1:]
+            else:
+                program, args = sys.executable, [os.path.abspath(sys.argv[0])] + sys.argv[1:]
+            started = QProcess.startDetached(program, args, os.getcwd())
+            if isinstance(started, tuple):
+                started = started[0]
+            if not started:
+                info(self, 'Настройки сброшены', 'Закройте программу и откройте её снова.')
+                return
+            self.close()
 
         # --- window size, position and table layouts between runs ----------------------------
 
@@ -556,6 +574,21 @@ def _smoke_steps(app, errors):
         if settings_page.theme.currentData() != 'system':
             errors.append('settings page theme selector out of step')
         window.help_dialog.close()
+        # settings reset: back to defaults, the database keeps its scans; the restart itself is not run here
+        restarted = []
+        window.restart = lambda: restarted.append(True)
+        window.ctx.save(min_size=5 * 1024 * 1024, font_scale=125, roots=[str(root)])
+        pump(50)
+        window.nav('settings').reset_settings()
+        pump(100)
+        from .. import settings as settingsmod
+        cfg = window.ctx.cfg
+        if restarted != [True] or cfg['min_size'] != settingsmod.DEFAULTS['min_size'] or cfg['roots'] != [] \
+                or cfg['font_scale'] != 100 or abs(theme.scale() - 1.0) > 0.01:
+            errors.append(f'settings reset incomplete: restart={restarted}, min_size={cfg["min_size"]}, '
+                          f'roots={cfg["roots"]}, font_scale={cfg["font_scale"]}')
+        if window.ctx.sid is None:
+            errors.append('settings reset lost the scan results')
         theme.apply(app, 'dark')
         pump()
         window.close()

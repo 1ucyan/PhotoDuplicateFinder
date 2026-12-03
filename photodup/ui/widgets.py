@@ -229,6 +229,13 @@ class Context(QObject):
             settings.save(con, **changes)
         self.settings_changed.emit()
 
+    def reset_settings(self):
+        """All settings back to their defaults (the settings table is emptied; nothing else changes)."""
+        with self.db_connect() as con:
+            settings.reset(con)
+            self.cfg = settings.load(con)
+        self.settings_changed.emit()
+
     def set_scan(self, sid):
         self.sid = sid
         self.scan_changed.emit()

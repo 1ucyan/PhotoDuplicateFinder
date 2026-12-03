@@ -43,3 +43,8 @@ def save(con, **changes):
         if key not in DEFAULTS:
             raise KeyError(key)
         con.execute('INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)', (key, json.dumps(value, ensure_ascii=False)))
+
+
+def reset(con):
+    """Forget every user setting: the next load() returns DEFAULTS. Scans, caches and the journal stay."""
+    con.execute('DELETE FROM settings')

@@ -622,6 +622,21 @@ def _tiff_with_preview(jpeg, orientation=6):
     return out + struct.pack('<I', 0) + jpeg
 
 
+class SettingsResetTests(Base):
+    def test_reset_keeps_scans_and_journal(self):
+        self.write('a/x.jpg', b'same')
+        self.write('b/x.jpg', b'same')
+        sid = self.scan()
+        with db.connect(self.db) as con:
+            settings.save(con, theme='dark', min_size=1, roots=['C:/Фото'], ui={'geometry': 'x'})
+        with db.connect(self.db) as con:
+            settings.reset(con)
+        with db.connect(self.db) as con:
+            self.assertEqual(settings.load(con), settings.DEFAULTS)
+            self.assertEqual(queries.latest_complete(con), sid)
+        self.assertEqual(self.summary(sid)['groups'], 1)
+
+
 class PreviewAndViewTests(Base):
     def test_raw_preview_is_found_and_rotated(self):
         try:
