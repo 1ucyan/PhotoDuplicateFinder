@@ -632,20 +632,37 @@ class _FirstFill(QObject):
         return False
 
 
-def setup_columns(view, ctx, key, left=(), widths=None):
-    """Every column can be widened or narrowed by dragging its header edge; the layout is restored.
+def setup_columns(view, ctx, key, left=(), widths=None, fixed=(), stretch=None):
+    """Column layout of a table, restored between runs.
 
     left: columns with paths or file names (aligned left, elided in the middle); others are centred.
-    widths: starting widths of the other columns, by index (110 px by default).
+    widths: starting widths by column index (110 px by default, 280 for path columns).
+    fixed: columns that keep their width; the user cannot drag them.
+    stretch: the column that takes whatever width is left, so the table always fills its area.
+    Every other column can be widened or narrowed by dragging its header edge.
     """
+    from .theme import scale
     header = view.horizontalHeader() if hasattr(view, 'horizontalHeader') else view.header()
     n = header.count()
     header.setStretchLastSection(False)
     header.setMinimumSectionSize(44)
     header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
+    k = max(1.0, scale())
+
+    def width(c):
+        return int((widths or {}).get(c, 280 if c in left else 110) * (k if c in fixed else 1))
+
+    def modes():
+        for c in range(n):
+            if c == stretch:
+                header.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
+            elif c in fixed:
+                header.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
+                header.resizeSection(c, width(c))
+            else:
+                header.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
     for c in range(n):
-        header.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
-        header.resizeSection(c, (widths or {}).get(c, 280 if c in left else 110))
+        header.resizeSection(c, width(c))
     view.setItemDelegate(AlignDelegate(view, left))
     view.setTextElideMode(Qt.TextElideMode.ElideMiddle)
     key = f'{key}/{n}'
@@ -653,10 +670,9 @@ def setup_columns(view, ctx, key, left=(), widths=None):
     saved = ctx.cfg.get('ui', {}).get('columns', {}).get(key)
     if saved:
         header.restoreState(QByteArray.fromBase64(saved.encode('ascii')))
-        for c in range(header.count()):              # an old state must not bring back fixed columns
-            header.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
-    else:
-        _FirstFill(view, header, left)
+    modes()                                        # a saved state must not change which columns are fixed
+    if not saved and stretch is None:
+        _FirstFill(view, header, [c for c in left if c not in fixed])
     return header
 
 

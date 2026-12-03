@@ -404,7 +404,7 @@ class GroupsPage(Page):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)   # Ctrl / Shift
         self.table.verticalHeader().hide()
         self.table.setShowGrid(False)
-        setup_columns(self.table, ctx, 'groups', left=(2,), widths={0: 70, 1: 90})
+        setup_columns(self.table, ctx, 'groups', left=(2,), widths={0: 64, 1: 90}, fixed=(0, 1), stretch=2)
         install_path_menu(self.table, lambda ix: [(2, 'Оставляемый файл', self.model.rows[ix.row()]['reference'])])
         self.table.selectionModel().currentRowChanged.connect(lambda cur, prev: self.show_group())
         self.table.selectionModel().selectionChanged.connect(lambda *_: self._update_buttons())

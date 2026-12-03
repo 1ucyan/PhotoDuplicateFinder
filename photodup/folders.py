@@ -18,7 +18,7 @@ class Overlap:
 
 
 def folder_overlaps(con, sid, min_shared=2):
-    """Pairs (A, B) sorted by how much of A is duplicated in B, then by size."""
+    """Pairs (A, B) sorted by how much of A is duplicated in B, then by size; each pair of folders once."""
     totals = Counter(os.path.dirname(p) for (p,) in con.execute(
         "SELECT path FROM files WHERE scan_id=? AND status NOT IN ('removed','linked')", (sid,)))
     groups = defaultdict(list)
@@ -39,7 +39,15 @@ def folder_overlaps(con, sid, min_shared=2):
                     size_of[(a, b)] += count * size
     result = [Overlap(a, b, n, totals[a], size_of[(a, b)]) for (a, b), n in shared.items() if n >= min_shared]
     result.sort(key=lambda o: (-o.percent, -o.bytes, o.folder))
-    return result
+    # Each pair of folders once: (A, B) and (B, A) show the same copies. The direction kept is the
+    # one where more of the first folder is duplicated; both buttons of the Folders page work on it.
+    seen, unique = set(), []
+    for o in result:
+        pair = frozenset((o.folder, o.other))
+        if pair not in seen:
+            seen.add(pair)
+            unique.append(o)
+    return unique
 
 
 def folder_removal(con, sid, pairs):

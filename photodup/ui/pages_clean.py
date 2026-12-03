@@ -71,7 +71,7 @@ class PlanPage(Page):
         rl.addWidget(self.summary)
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(['Файл', 'Папка', 'Размер'])
-        setup_columns(self.tree, ctx, 'plan', left=(0, 1), widths={2: 100})
+        setup_columns(self.tree, ctx, 'plan', left=(0, 1), widths={0: 300, 2: 100}, fixed=(2,), stretch=1)
         install_path_menu(self.tree, lambda ix: [(0, 'Файл', self.tree.itemFromIndex(ix).toolTip(0)),
                                                  (1, 'Папка', self.tree.itemFromIndex(ix).text(1))])
         self.tree.setUniformRowHeights(True)
@@ -209,7 +209,8 @@ class FoldersPage(Page):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        setup_columns(self.table, ctx, 'folders', left=(0, 1), widths={2: 100, 3: 100, 4: 100})
+        setup_columns(self.table, ctx, 'folders', left=(0, 1), widths={0: 340, 2: 100, 3: 110, 4: 100},
+                      fixed=(2, 3, 4), stretch=1)
         install_path_menu(self.table, lambda ix: [(0, 'Папка', self.rows[ix.row()].folder),
                                                   (1, 'Её копии', self.rows[ix.row()].other)])
         self.table.itemSelectionChanged.connect(self._selection)
@@ -217,10 +218,10 @@ class FoldersPage(Page):
             lambda item: reveal(self.rows[item.row()].other if item.column() == 1 else self.rows[item.row()].folder))
 
         # Each button stands above the column whose folder it removes.
-        self.remove_folder_btn = button('Удалить папку', lambda: self.remove(copy=False), 'Danger')
+        self.remove_folder_btn = button('Удалить папку', lambda: self.remove(copy=False), 'Primary')
         self.remove_folder_btn.setToolTip('Убрать из папки первого столбца файлы, копии которых есть в папке '
                                           'второго столбца. Опустевшая папка удаляется.')
-        self.remove_copy_btn = button('Удалить копию папки', lambda: self.remove(copy=True), 'Danger')
+        self.remove_copy_btn = button('Удалить копию папки', lambda: self.remove(copy=True), 'Primary')
         self.remove_copy_btn.setToolTip('Убрать из папки второго столбца файлы, копии которых есть в папке '
                                         'первого столбца. Опустевшая папка удаляется.')
         self.action = action_combo(ctx)

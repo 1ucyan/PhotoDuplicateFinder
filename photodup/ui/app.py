@@ -426,6 +426,18 @@ def _smoke_steps(app, errors):
             errors.append(f'multi-group selection not reflected: {groups.remove_all.text()!r}')
         groups.table.clearSelection()
         groups.table.selectRow(0)
+        # column layouts: fixed number columns, one column filling the rest
+        from PySide6.QtWidgets import QHeaderView
+        fixed, stretch = QHeaderView.ResizeMode.Fixed, QHeaderView.ResizeMode.Stretch
+        for view, want in ((groups.table, (fixed, fixed, stretch)),
+                           (window.nav('plan').tree, (QHeaderView.ResizeMode.Interactive, stretch, fixed)),
+                           (window.nav('folders').table, (QHeaderView.ResizeMode.Interactive, stretch, fixed, fixed, fixed))):
+            h = view.horizontalHeader() if hasattr(view, 'horizontalHeader') else view.header()
+            got = tuple(h.sectionResizeMode(c) for c in range(h.count()))
+            if got != want:
+                errors.append(f'column modes of {type(view).__name__}: {got}')
+        window.nav('groups')
+        pump(50)
         # corner icons are drawn
         if window.theme_btn.icon().isNull() or window.help_btn.icon().isNull():
             errors.append('corner icons are empty')
@@ -474,15 +486,19 @@ def _smoke_steps(app, errors):
             if abs(folders.remove_copy_btn.x() - header.sectionViewportPosition(1)) > 6:
                 errors.append('"Удалить копию папки" is not above its column')
             backup = str(root / 'Backup')
-            pick = [i for i, o in enumerate(folders.rows) if o.folder == backup]
+            pairs = [(o.folder, o.other) for o in folders.rows]
+            if len({frozenset(p) for p in pairs}) != len(pairs):
+                errors.append(f'a folder pair is listed twice: {pairs}')
+            # Backup may be in either column: each pair is listed once, in one direction.
+            pick = [(i, o.other == backup) for i, o in enumerate(folders.rows) if backup in (o.folder, o.other)]
             if not pick:
-                errors.append(f'no folder pair for {backup}: {[o.folder for o in folders.rows]}')
+                errors.append(f'no folder pair for {backup}: {pairs}')
             else:
                 folders.table.clearSelection()
-                folders.table.selectRow(pick[0])
+                folders.table.selectRow(pick[0][0])
                 folders.action.setCurrentIndex(folders.action.findData('quarantine'))
                 window.ctx.save(no_confirm=True, quarantine_dir=str(root.parent / 'quarantine'))
-                folders.remove(copy=False)
+                folders.remove(copy=pick[0][1])
                 wait_idle()
                 window.ctx.save(no_confirm=False)
                 if not all((root / 'Archive' / n).exists() for n in ('a.jpg', 'b.png')):

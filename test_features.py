@@ -252,7 +252,7 @@ class FolderAndImportTests(Base):
         with db.connect(self.db) as con:
             o = {(Path(x.folder).name, Path(x.other).name): x for x in folder_overlaps(con, sid)}
         self.assertEqual(o[('Backup', 'Photos')].percent, 100.0)
-        self.assertEqual(o[('Photos', 'Backup')].percent, 75.0)
+        self.assertNotIn(('Photos', 'Backup'), o)                 # each pair of folders once
 
     def test_remove_folder_keeps_files_without_copies(self):
         for i in range(3):
