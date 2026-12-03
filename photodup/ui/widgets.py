@@ -645,7 +645,9 @@ def setup_columns(view, ctx, key, left=(), widths=None, fixed=(), stretch=None):
     left: columns with paths or file names (aligned left, elided in the middle); others are centred.
     widths: starting widths by column index (110 px by default, 280 for path columns).
     fixed: columns that keep their width; the user cannot drag them.
-    stretch: the column that takes whatever width is left, so the table always fills its area.
+    stretch: the column (or a tuple of columns, sharing it equally) that takes whatever width is left,
+             so the table always fills its area; a horizontal scroll bar appears only when even the
+             fixed columns do not fit (a very large font in a narrow window).
     Every other column can be widened or narrowed by dragging its header edge.
     """
     from .theme import scale
@@ -655,13 +657,14 @@ def setup_columns(view, ctx, key, left=(), widths=None, fixed=(), stretch=None):
     header.setMinimumSectionSize(44)
     header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
     k = max(1.0, scale())
+    stretched = () if stretch is None else (stretch,) if isinstance(stretch, int) else tuple(stretch)
 
     def width(c):
         return int((widths or {}).get(c, 280 if c in left else 110) * (k if c in fixed else 1))
 
     def modes():
         for c in range(n):
-            if c == stretch:
+            if c in stretched:
                 header.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
             elif c in fixed:
                 header.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
@@ -678,7 +681,7 @@ def setup_columns(view, ctx, key, left=(), widths=None, fixed=(), stretch=None):
     if saved:
         header.restoreState(QByteArray.fromBase64(saved.encode('ascii')))
     modes()                                        # a saved state must not change which columns are fixed
-    if not saved and stretch is None:
+    if not saved and not stretched:
         _FirstFill(view, header, [c for c in left if c not in fixed])
     return header
 

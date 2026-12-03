@@ -18,14 +18,14 @@ from .widgets import (FolderList, LightTable, PathPicker, PhotoCard, ask, button
                       error, hrow, human, info, install_path_menu, label, panel, reveal, setup_columns)
 
 
-def _table(ctx, key, headers, left=(), widths=None):
+def _table(ctx, key, headers, left=(), widths=None, fixed=(), stretch=None):
     t = QTableWidget(0, len(headers))
     t.setHorizontalHeaderLabels(headers)
     t.verticalHeader().hide()
     t.setShowGrid(False)
     t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
     t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-    setup_columns(t, ctx, key, left=left, widths=widths)
+    setup_columns(t, ctx, key, left=left, widths=widths, fixed=fixed, stretch=stretch)
     return t
 
 
@@ -273,7 +273,7 @@ class JournalPage(Page):
         self.header('Журнал', 'Каждая операция с файлами. Файлы из карантина и жёсткие ссылки можно вернуть '
                               'как было; из корзины — средствами Windows.')
         self.batches = _table(ctx, 'batches', ['Когда', 'Действие', 'Файлов', 'Выполнено', 'Возвращено', 'Пропущено'],
-                              widths={0: 150, 1: 200})
+                              widths={0: 150, 1: 200}, fixed=(0, 2, 3, 4, 5), stretch=1)
         self.batches.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.batches.setMaximumHeight(240)
         self.batches.itemSelectionChanged.connect(self.show_batch)
@@ -287,7 +287,7 @@ class JournalPage(Page):
         self.export_btn.setMenu(menu)
         self.root.addWidget(hrow(self.quarantine_btn, self.export_btn, None, self.undo_btn))
         self.entries = _table(ctx, 'entries', ['Статус', 'Файл', 'Куда', 'Оставлен', 'Сообщение'], left=(1, 2, 3),
-                              widths={0: 130, 4: 260})
+                              widths={0: 130, 4: 260}, fixed=(0, 4), stretch=(1, 2, 3))
         install_path_menu(self.entries, lambda ix: [(1, 'Файл', _cell(self.entries, ix.row(), 1)),
                                                     (2, 'Куда', _cell(self.entries, ix.row(), 2)),
                                                     (3, 'Оставлен', _cell(self.entries, ix.row(), 3))])
