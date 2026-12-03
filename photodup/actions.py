@@ -367,8 +367,14 @@ def _stem_shared(path):
 def undo_batch(db, batch, *, cancel=None, progress=_noop):
     """Undo a batch: move quarantined files back, turn hard links back into independent copies.
 
-    Files sent to the recycle bin are restored from the recycle bin by the user.
+    Files sent to the recycle bin are restored from the recycle bin by the user. A «Смена даты» batch
+    gets its previous file dates back.
     """
+    with connect(db) as con:
+        redate = con.execute('SELECT 1 FROM date_log WHERE batch=? LIMIT 1', (batch,)).fetchone()
+    if redate:
+        from .dates import undo_dates
+        return undo_dates(db, batch, cancel=cancel, progress=progress)
     stop = make_stop(cancel)
     result = {'restored': 0, 'failed': 0, 'skipped': 0, 'cancelled': False}
     with exclusive_operation(db), connect(db) as con:

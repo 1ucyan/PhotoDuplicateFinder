@@ -110,8 +110,10 @@ def export_csv(con, sid, path):
             w.writerow(values)
 
 
-JOURNAL_STATUS = {'moved': 'Выполнено', 'failed': 'Пропущено', 'pending': 'Не подтверждено',
-                  'restored': 'Возвращено'}
+JOURNAL_STATUS = {'moved': 'Выполнено', 'changed': 'Выполнено', 'failed': 'Пропущено',
+                  'pending': 'Не подтверждено', 'restored': 'Возвращено'}
+REDATE = 'redate'                    # action name of «Смена даты» batches (they live in date_log)
+REDATE_TITLE = 'Смена даты'
 JOURNAL_HEADER = ['Время', 'Действие', 'Статус', 'Файл', 'Куда перемещён', 'Оставлен файл', 'Сообщение', 'Операция']
 
 
@@ -128,8 +130,10 @@ def export_journal_csv(con, path, batch=None):
     from .actions import ACTIONS
     if batch is None:
         rows = con.execute('SELECT * FROM deletion_log ORDER BY id').fetchall()
+        dated = con.execute('SELECT * FROM date_log ORDER BY id').fetchall()
     else:
         rows = con.execute('SELECT * FROM deletion_log WHERE batch=? ORDER BY id', (batch,)).fetchall()
+        dated = con.execute('SELECT * FROM date_log WHERE batch=? ORDER BY id', (batch,)).fetchall()
     with open(path, 'w', encoding='utf-8-sig', newline='') as f:
         w = csv.writer(f, delimiter=';')
         w.writerow(JOURNAL_HEADER)
@@ -137,7 +141,28 @@ def export_journal_csv(con, path, batch=None):
             w.writerow([(r['time'] or '')[:19].replace('T', ' '), ACTIONS.get(r['action'], r['action']),
                         JOURNAL_STATUS.get(r['status'], r['status'])] +
                        [_cell(r[k]) for k in ('path', 'dest', 'keep_path', 'message')] + [r['batch'] or 'до версии 3'])
-    return len(rows)
+        for r in dated:                     # «Куда» holds the new date, «Оставлен файл» the previous dates
+            new, old = redate_texts(r)
+            w.writerow([(r['time'] or '')[:19].replace('T', ' '), REDATE_TITLE,
+                        JOURNAL_STATUS.get(r['status'], r['status']), _cell(r['path']), new, old,
+                        _cell(r['message']), r['batch']])
+    return len(rows) + len(dated)
+
+
+def redate_texts(r):
+    """(new date, previous dates) of a date_log row, as the journal shows them."""
+    from .dates import SOURCES, local_text
+    new = r['taken'] or ''
+    if r['source']:
+        new += f" ({SOURCES.get(r['source'], r['source'])})"
+    created, modified = local_text(r['old_created_ns']), local_text(r['old_modified_ns'])
+    if not modified:
+        old = ''
+    elif created and created != modified:
+        old = f'создан {created}, изменён {modified}'
+    else:
+        old = modified
+    return new, old
 
 
 def latest_complete(con):
@@ -156,9 +181,18 @@ def operations(con, limit=5000):
 
 
 def batches(con):
-    return con.execute('''SELECT batch, action, MIN(time) AS started, COUNT(*) AS files,
-        SUM(status='moved') AS moved, SUM(status='restored') AS restored, SUM(status='failed') AS failed
-        FROM deletion_log WHERE batch IS NOT NULL GROUP BY batch ORDER BY MIN(id) DESC''').fetchall()
+    """Operations, newest first: file actions (deletion_log) and date changes (date_log).
+
+    `moved` counts files still changed by the operation, so it says whether undo has anything to do.
+    """
+    return con.execute('''SELECT * FROM (
+        SELECT batch, action, MIN(time) AS started, COUNT(*) AS files,
+         SUM(status='moved') AS moved, SUM(status='restored') AS restored, SUM(status='failed') AS failed
+         FROM deletion_log WHERE batch IS NOT NULL GROUP BY batch
+        UNION ALL
+        SELECT batch, 'redate', MIN(time), COUNT(*), SUM(status='changed'), SUM(status='restored'),
+         SUM(status='failed') FROM date_log GROUP BY batch)
+        ORDER BY started DESC, batch DESC''').fetchall()
 
 
 def database_size(db):

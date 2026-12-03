@@ -1,18 +1,21 @@
-"""Pages: similar photos, import check, operations journal, settings."""
+"""Pages: similar photos, shooting date as file date, import check, operations journal, settings."""
 import os
 from datetime import datetime
 
 from PySide6.QtCore import QStandardPaths, Qt
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QListWidget, QListWidgetItem,
                                QMenu, QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout,
                                QWidget)
 
 from .. import actions, queries
+from ..dates import SOURCES, apply_dates, check_dates, local_text, same_time
 from ..db import connect, exclusive_operation, prune_history, vacuum
 from ..fsutil import QUARANTINE_NAME
 from ..importcheck import copy_missing, import_check
 from ..similar import find_similar
 from .pages_main import Page, action_combo, result_text
+from . import theme
 from .theme import FONT_SCALES
 from .widgets import (FolderList, LightTable, PathPicker, PhotoCard, ask, button, confirm_removal, count, date_of,
                       error, hrow, human, info, install_path_menu, label, panel, reveal, setup_columns)
@@ -184,6 +187,162 @@ class SimilarPage(Page):
         ctx.run('Убираю снимки', job, done)
 
 
+# --- shooting date as file date -----------------------------------------------------------------
+
+class DatesPage(Page):
+    key, nav_title = 'dates', 'Смена даты'
+    SHOW = 5000             # rows shown at once; «Сменить даты» still works on all of them
+    FILTERS = (('differs', 'Только с другой датой'), ('nodate', 'Без даты съёмки'), ('all', 'Все файлы'))
+
+    def __init__(self, ctx, loader, nav):
+        super().__init__(ctx, loader, nav)
+        self.header('Смена даты', 'Дата создания и дата изменения файла становятся датой съёмки. Само фото не '
+                                  'меняется. Прежние даты сохраняются в журнале, их можно вернуть.')
+        cfg = ctx.cfg
+        box, lay = panel()
+        lay.addWidget(label('Папки', 'H2'))
+        self.folders = FolderList(cfg['date_roots'] or cfg['roots'], 'Добавьте папки с фотографиями', height=80)
+        self.folders.changed.connect(lambda: ctx.save(date_roots=self.folders.folders()))
+        lay.addWidget(self.folders)
+        self.video = QCheckBox('Учитывать видео MOV, MP4 и M4V')
+        self.video.setChecked(cfg['date_video'])
+        self.video.toggled.connect(lambda v: ctx.save(date_video=v))
+        self.names = QCheckBox('Если в файле нет даты съёмки, брать её из имени файла')
+        self.names.setToolTip('Например, IMG_20230512_141530.jpg или IMG-20230512-WA0001.jpg (WhatsApp: только '
+                              'дата, время ставится 12:00).')
+        self.names.setChecked(cfg['date_names'])
+        self.names.toggled.connect(lambda v: ctx.save(date_names=v))
+        self.shift = QSpinBox()
+        self.shift.setRange(-23, 23)
+        self.shift.setSuffix(' ч')
+        self.shift.setSpecialValueText('без поправки')
+        self.shift.setMinimumWidth(130)
+        self.shift.setToolTip('Сдвигает все найденные даты съёмки, например если часы камеры отставали или '
+                              'снимки сделаны в другом часовом поясе. Применяется при следующей проверке.')
+        self.check_btn = button('Проверить', self.check, 'Primary')
+        lay.addWidget(self.video)
+        lay.addWidget(self.names)
+        lay.addWidget(hrow(label('Поправка времени', 'Muted'), self.shift, None, self.check_btn))
+        self.root.addWidget(box)
+
+        self.summary = label('Выберите папки и нажмите «Проверить». Файлы при проверке не меняются.', 'Lead', wrap=True)
+        self.filter = QComboBox()
+        for key, title in self.FILTERS:
+            self.filter.addItem(title, key)
+        self.filter.currentIndexChanged.connect(self._show_rows)
+        self.root.addWidget(hrow(self.summary, self.filter, stretch_at=0))
+        self.table = _table(ctx, 'dates', ['Файл', 'Дата съёмки', 'Откуда', 'Дата создания', 'Дата изменения'],
+                            left=(0,), widths={1: 150, 2: 130, 3: 150, 4: 150}, fixed=(1, 2, 3, 4), stretch=0)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.itemSelectionChanged.connect(self._update_button)
+        self.table.itemDoubleClicked.connect(lambda item: reveal(self.shown[item.row()]['path']))
+        install_path_menu(self.table, lambda ix: [(0, 'Файл', self.shown[ix.row()]['path'])])
+        self.root.addWidget(self.table, 1)
+        self.apply_btn = button('Сменить даты', self.apply, 'Primary')
+        self.root.addWidget(hrow(label('Выделите строки, чтобы сменить даты только у них.', 'Muted'), None,
+                                 self.apply_btn))
+        self.busy_widgets += [self.check_btn]
+        self.result, self.shown = None, []
+        self._update_button()
+
+    def check(self):
+        folders = self.folders.folders()
+        if not folders:
+            error(self, 'Добавьте хотя бы одну папку.')
+            return
+        video, names, shift = self.video.isChecked(), self.names.isChecked(), self.shift.value()
+        threads = self.ctx.cfg['threads'] or 2
+        self.ctx.run('Читаю даты съёмки', lambda c, p: check_dates(folders, include_video=video, use_names=names,
+                                                                  shift_hours=shift, cancel=c, progress=p,
+                                                                  threads=threads), self.show)
+
+    def show(self, result):
+        self.result = result
+        n = result.counts()
+        text = (f"Проверено: {count(len(result.rows), 'файл', 'файла', 'файлов')}. "
+                f"Дата отличается от даты съёмки: {n['differs']}. Уже совпадает: {n['same']}. "
+                f"Без даты съёмки: {n['nodate']}.")
+        if result.errors:
+            text += f' Не удалось прочитать: {len(result.errors)}.'
+        self.summary.setText(text)
+        self._show_rows()
+
+    def _show_rows(self):
+        if self.result is None:
+            return
+        want = self.filter.currentData()
+        rows = [r for r in self.result.rows if want == 'all' or r['state'] == want]
+        rows.sort(key=lambda r: r['path'].lower())
+        self.shown = rows[:self.SHOW]
+        t = theme.tokens(self.ctx.cfg['theme'])
+        differs = QBrush(QColor(t['danger']))
+        self.table.setUpdatesEnabled(False)
+        self.table.setRowCount(len(self.shown))
+        for i, r in enumerate(self.shown):
+            values = (r['path'], r['taken'] or '—', SOURCES.get(r['source'], ''),
+                      local_text(r['created_ns']), local_text(r['mtime_ns']))
+            for j, v in enumerate(values):
+                item = QTableWidgetItem(v)
+                if j == 0:
+                    item.setToolTip(v)
+                elif j == 3 and r['target_ns'] is not None and r['created_ns'] is not None \
+                        and not same_time(r['created_ns'], r['target_ns']):
+                    item.setForeground(differs)
+                elif j == 4 and r['target_ns'] is not None and not same_time(r['mtime_ns'], r['target_ns']):
+                    item.setForeground(differs)
+                self.table.setItem(i, j, item)
+        self.table.setUpdatesEnabled(True)
+        if len(rows) > self.SHOW:
+            self.summary.setText(self.summary.text().split(' Показаны')[0] +
+                                 f' Показаны первые {self.SHOW} из {len(rows)}.')
+        self._update_button()
+
+    def _targets(self):
+        """Rows «Сменить даты» works on: the selected ones, or every row whose date differs."""
+        selected = sorted({ix.row() for ix in self.table.selectionModel().selectedRows()})
+        if selected:
+            return [self.shown[i] for i in selected if self.shown[i]['state'] == 'differs']
+        return [r for r in (self.result.rows if self.result else []) if r['state'] == 'differs']
+
+    def _update_button(self):
+        n = len(self._targets())
+        self.apply_btn.setText(f'Сменить даты: {n}' if n else 'Сменить даты')
+        self.apply_btn.setEnabled(bool(n) and not self.ctx.busy)
+
+    def busy_changed(self, busy):
+        self._update_button()
+
+    def apply(self):
+        rows = self._targets()
+        if not rows or self.ctx.busy:
+            return
+        if not ask(self, 'Сменить даты', f"Дата создания и дата изменения станут датой съёмки у "
+                                         f"{count(len(rows), 'файла', 'файлов', 'файлов')}.\n\nСамо фото не меняется. "
+                                         'Прежние даты сохраняются в журнале, их можно вернуть кнопкой '
+                                         '«Вернуть прежние даты».', 'Сменить даты'):
+            return
+        db = self.ctx.db
+
+        def done(r):
+            changed = r['changed_paths']
+            for row in self.result.rows:
+                if row['path'] in changed:
+                    row['mtime_ns'] = row['target_ns']
+                    if row['created_ns'] is not None:
+                        row['created_ns'] = row['target_ns']
+                    row['state'] = 'same'
+            self.ctx.data_changed.emit()
+            self.show(self.result)
+            text = f"Даты изменены: {count(r['changed'], 'файл', 'файла', 'файлов')}."
+            if r['failed']:
+                text += f" Пропущено: {r['failed']}, причины — в разделе «Журнал»."
+            if r['cancelled']:
+                text += ' Операция остановлена.'
+            info(self, 'Готово', text + '\n\nВернуть прежние даты можно в разделе «Журнал».')
+        self.ctx.run('Меняю даты', lambda c, p: apply_dates(db, rows, cancel=c, progress=p), done,
+                     lambda e: (self.ctx.data_changed.emit(), e and error(self, str(e))))
+
+
 # --- import check ------------------------------------------------------------------------------
 
 class ImportPage(Page):
@@ -289,9 +448,9 @@ class JournalPage(Page):
         self.root.addWidget(hrow(self.quarantine_btn, self.export_btn, None, self.undo_btn))
         self.entries = _table(ctx, 'entries', ['Статус', 'Файл', 'Куда', 'Оставлен', 'Сообщение'], left=(1, 2, 3),
                               widths={0: 130, 4: 260}, fixed=(0, 4), stretch=(1, 2, 3))
-        install_path_menu(self.entries, lambda ix: [(1, 'Файл', _cell(self.entries, ix.row(), 1)),
-                                                    (2, 'Куда', _cell(self.entries, ix.row(), 2)),
-                                                    (3, 'Оставлен', _cell(self.entries, ix.row(), 3))])
+        install_path_menu(self.entries, lambda ix: [(1, 'Файл', _cell(self.entries, ix.row(), 1))] + (
+            [] if self._redate() else [(2, 'Куда', _cell(self.entries, ix.row(), 2)),
+                                       (3, 'Оставлен', _cell(self.entries, ix.row(), 3))]))
         self.root.addWidget(self.entries, 1)
         self.busy_widgets += [self.undo_btn]
         self.rows = []
@@ -307,7 +466,7 @@ class JournalPage(Page):
         if legacy:
             self.rows.append({'batch': None, 'action': 'trash', 'started': 'до версии 3', 'files': legacy,
                               'moved': None, 'restored': None, 'failed': None})
-        _fill(self.batches, [((r['started'] or '')[:16].replace('T', ' '), actions.ACTIONS.get(r['action'], r['action']),
+        _fill(self.batches, [((r['started'] or '')[:16].replace('T', ' '), self._action_title(r['action']),
                               r['files'], r['moved'], r['restored'], r['failed']) for r in self.rows])
         if self.rows:
             self.batches.selectRow(0)
@@ -315,15 +474,35 @@ class JournalPage(Page):
             self.entries.setRowCount(0)
         self.show_batch()
 
+    @staticmethod
+    def _action_title(action):
+        return queries.REDATE_TITLE if action == queries.REDATE else actions.ACTIONS.get(action, action)
+
     def _current(self):
         sel = self.batches.selectionModel().selectedRows()
         return self.rows[sel[0].row()] if sel else None
 
+    def _redate(self):
+        b = self._current()
+        return bool(b and b['action'] == queries.REDATE)
+
+    ENTRY_HEADERS = ['Статус', 'Файл', 'Куда', 'Оставлен', 'Сообщение']
+    REDATE_HEADERS = ['Статус', 'Файл', 'Новая дата', 'Прежняя дата', 'Сообщение']
+
     def show_batch(self):
         b = self._current()
-        self.undo_btn.setEnabled(bool(b and b['batch'] and b['action'] in ('quarantine', 'hardlink') and b['moved'])
-                                 and not self.ctx.busy)
+        redate = self._redate()
+        self.undo_btn.setText('Вернуть прежние даты' if redate else 'Вернуть файлы этой операции')
+        self.undo_btn.setEnabled(bool(b and b['batch'] and b['action'] in ('quarantine', 'hardlink', queries.REDATE)
+                                      and b['moved']) and not self.ctx.busy)
+        self.entries.setHorizontalHeaderLabels(self.REDATE_HEADERS if redate else self.ENTRY_HEADERS)
         if not b:
+            return
+        if redate:
+            with self.ctx.db_connect() as con:
+                rows = con.execute('SELECT * FROM date_log WHERE batch=? ORDER BY id', (b['batch'],)).fetchall()
+            _fill(self.entries, [(STATUS.get(r['status'], r['status']), r['path'], *queries.redate_texts(r),
+                                  r['message'] or '') for r in rows])
             return
         with self.ctx.db_connect() as con:
             if b['batch']:
@@ -359,8 +538,13 @@ class JournalPage(Page):
 
     def undo(self):
         b = self._current()
-        if not b or not ask(self, 'Вернуть файлы', f"Вернуть файлы операции от {b['started'][:16].replace('T', ' ')}?"
-                                                   '\nПосле этого выполните поиск заново.', 'Вернуть'):
+        when = (b or {}).get('started', '')[:16].replace('T', ' ')
+        if b and b['action'] == queries.REDATE:
+            question = ('Вернуть прежние даты', f'Вернуть файлам операции от {when} даты, которые были до смены?\n'
+                                                 'Файлы, изменённые после смены даты, не трогаются.')
+        else:
+            question = ('Вернуть файлы', f'Вернуть файлы операции от {when}?\nПосле этого выполните поиск заново.')
+        if not b or not ask(self, *question, 'Вернуть'):
             return
         db, batch = self.ctx.db, b['batch']
 

@@ -22,7 +22,7 @@ def _window_class():
     from .help import HelpDialog
     from .pages_clean import FoldersPage, PlanPage
     from .pages_main import GroupsPage, ScanPage
-    from .pages_tools import ImportPage, JournalPage, SettingsPage, SimilarPage
+    from .pages_tools import DatesPage, ImportPage, JournalPage, SettingsPage, SimilarPage
     from .widgets import Context, TaskBar, ThumbLoader, ask, info, label, saved_layouts
 
     class MainWindow(QMainWindow):
@@ -69,7 +69,7 @@ def _window_class():
             args = (self.ctx, self.loader, self.nav)
             plan = PlanPage(*args)
             self.pages = [ScanPage(*args), GroupsPage(*args), plan, FoldersPage(*args, plan), SimilarPage(*args),
-                          ImportPage(*args), JournalPage(*args), SettingsPage(*args)]
+                          DatesPage(*args), ImportPage(*args), JournalPage(*args), SettingsPage(*args)]
             for page in self.pages:
                 self.stack.addWidget(page)
                 self.navlist.addItem(QListWidgetItem(page.nav_title))
@@ -451,7 +451,8 @@ def _smoke_steps(app, errors):
         for key, view, keep in (('groups', groups.table, (0, 1)), ('plan', window.nav('plan').tree, (2,)),
                                 ('folders', window.nav('folders').table, (2, 3, 4)),
                                 ('journal', journal.batches, (0, 2, 3, 4, 5)), ('journal', journal.entries, (0, 4)),
-                                ('import', window.nav('import').table, (1, 2))):
+                                ('import', window.nav('import').table, (1, 2)),
+                                ('dates', window.nav('dates').table, (1, 2, 3, 4))):
             window.nav(key)
             pump(80)
             h = view.horizontalHeader() if hasattr(view, 'horizontalHeader') else view.header()
@@ -552,6 +553,58 @@ def _smoke_steps(app, errors):
                     errors.append('folder removal touched the kept folder')
                 if (root / 'Backup').exists() and any((root / 'Backup').iterdir()):
                     errors.append(f'Backup not emptied: {[p.name for p in (root / "Backup").iterdir()]}')
+        # «Смена даты»: file dates follow the shooting date in EXIF, the journal gives the old ones back
+        import struct
+        from datetime import datetime
+        from .. import dates as datesmod
+        shot_dir = Path(tmp).resolve() / 'dates'
+        shot_dir.mkdir()
+        shot = shot_dir / 'IMG_1.jpg'
+        value = b'2021:06:15 10:20:30\x00'            # IFD0 at 8 -> Exif IFD at 26 -> DateTimeOriginal at 44
+        tiff = (b'II*\x00' + struct.pack('<IH', 8, 1) + struct.pack('<HHII', 0x8769, 4, 1, 26) + b'\x00' * 4 +
+                struct.pack('<H', 1) + struct.pack('<HHII', 0x9003, 2, len(value), 44) + b'\x00' * 4 + value)
+        app1 = b'Exif\x00\x00' + tiff
+        plain = (root / 'Archive' / 'a.jpg').read_bytes()
+        shot.write_bytes(plain[:2] + b'\xff\xe1' + struct.pack('>H', len(app1) + 2) + app1 + plain[2:])
+        old = 1500000000 * 10 ** 9
+        os.utime(shot, ns=(old, old))
+        old_created = datesmod.created_ns(os.stat(shot))
+        target = int(datetime(2021, 6, 15, 10, 20, 30).timestamp()) * 10 ** 9
+        dates_page = window.nav('dates')
+        pump()
+        dates_page.folders.set_folders([str(shot_dir)])
+        dates_page.check()
+        wait_idle()
+        pump(50)
+        rows = dates_page.result.rows if dates_page.result else []
+        if len(rows) != 1 or rows[0]['state'] != 'differs' or rows[0]['target_ns'] != target \
+                or dates_page.table.rowCount() != 1 or not dates_page.apply_btn.isEnabled():
+            errors.append(f'dates check: {rows}')
+        else:
+            dates_page.apply()
+            wait_idle()
+            pump(50)
+            st = os.stat(shot)
+            if not datesmod.same_time(st.st_mtime_ns, target):
+                errors.append(f'dates: modification time not set ({st.st_mtime_ns} != {target})')
+            if sys.platform == 'win32' and not datesmod.same_time(datesmod.created_ns(st), target):
+                errors.append(f'dates: creation time not set ({datesmod.created_ns(st)} != {target})')
+            journal = window.nav('journal')
+            pump()
+            if not journal.rows or journal.rows[0]['action'] != 'redate':
+                errors.append(f'dates: no journal entry ({journal.rows[:1]})')
+            else:
+                journal.batches.selectRow(0)
+                pump(50)
+                if journal.entries.horizontalHeaderItem(2).text() != 'Новая дата' or not journal.undo_btn.isEnabled():
+                    errors.append('dates: journal does not offer «Вернуть прежние даты»')
+                journal.undo()
+                wait_idle()
+                pump(50)
+                st = os.stat(shot)
+                if st.st_mtime_ns != old or (old_created is not None and
+                                             not datesmod.same_time(datesmod.created_ns(st), old_created)):
+                    errors.append('dates: undo did not restore the previous dates')
         # journal export and the remembered window layout
         from .. import queries
         with window.ctx.db_connect() as con:

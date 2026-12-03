@@ -19,6 +19,9 @@ DEFAULTS = {
     'ui': {},                  # window geometry, splitter and column layouts
     'similar_threshold': 6,    # Hamming distance of 64-bit dHash
     'theme': 'system',         # system | light | dark
+    'date_roots': [],          # «Смена даты»: folders; empty = the folders of «Поиск»
+    'date_video': True,        # «Смена даты»: videos too
+    'date_names': True,        # «Смена даты»: date from the file name when the file has none
     'rules': {
         'keep_folders': [],
         'remove_folders': [],

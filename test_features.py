@@ -5,6 +5,7 @@ import io
 import json
 import os
 import struct
+import sys
 import tempfile
 import unittest
 import zlib
@@ -725,6 +726,171 @@ class PreviewAndViewTests(Base):
         self.assertEqual(cells[1:3], ['В карантин', 'Выполнено'])
         self.assertEqual(cells[3], copy['path'])
         self.assertEqual(queries._cell('=SUM(A1)'), "'=SUM(A1)")      # no formulas from file names
+
+
+# --- «Смена даты» ----------------------------------------------------------------------------
+
+def exif_jpeg(taken, offset=None, subsec=None, body=b'pixels'):
+    """Minimal JPEG whose APP1 holds IFD0 -> Exif IFD with DateTimeOriginal (+ offset, subseconds)."""
+    tags = [(0x9003, taken.encode() + b'\x00')]
+    if offset:
+        tags.append((0x9011, offset.encode() + b'\x00'))
+    if subsec:
+        tags.append((0x9291, subsec.encode() + b'\x00'))
+    ifd0_at = 8
+    exif_at = ifd0_at + 2 + 12 + 4
+    data_at = exif_at + 2 + 12 * len(tags) + 4
+    tiff = b'II*\x00' + struct.pack('<I', ifd0_at)
+    tiff += struct.pack('<H', 1) + struct.pack('<HHII', 0x8769, 4, 1, exif_at) + b'\x00' * 4
+    entries, blobs, at = b'', b'', data_at
+    for tag, value in tags:
+        if len(value) <= 4:
+            entries += struct.pack('<HHI', tag, 2, len(value)) + value.ljust(4, b'\x00')
+        else:
+            entries += struct.pack('<HHII', tag, 2, len(value), at)
+            blobs += value
+            at += len(value)
+    tiff += struct.pack('<H', len(tags)) + entries + b'\x00' * 4 + blobs
+    app1 = b'Exif\x00\x00' + tiff
+    return (b'\xff\xd8' + b'\xff\xe0' + struct.pack('>H', 16) + b'JFIF\x00' + b'\x00' * 9 +
+            b'\xff\xe1' + struct.pack('>H', len(app1) + 2) + app1 +
+            b'\xff\xda' + struct.pack('>H', 2) + body + b'\xff\xd9')
+
+
+def box(kind, payload):
+    return struct.pack('>I', len(payload) + 8) + kind + payload
+
+
+def mp4(seconds_since_1904=None, apple=None):
+    """Tiny MP4: ftyp, mdat, then moov with mvhd and optionally Apple's creationdate key."""
+    children = b''
+    if seconds_since_1904 is not None:
+        children += box(b'mvhd', b'\x00\x00\x00\x00' + struct.pack('>II', seconds_since_1904, 0) + b'\x00' * 88)
+    if apple:
+        key = b'com.apple.quicktime.creationdate'
+        keys = box(b'keys', b'\x00' * 4 + struct.pack('>I', 1) + struct.pack('>I', len(key) + 8) + b'mdta' + key)
+        item = box(struct.pack('>I', 1), box(b'data', struct.pack('>II', 1, 0) + apple.encode()))
+        children += box(b'meta', box(b'hdlr', b'\x00' * 24) + keys + box(b'ilst', item))
+    return box(b'ftyp', b'qt  \x00\x00\x00\x00') + box(b'mdat', b'\x00' * 64) + box(b'moov', children)
+
+
+class DateSourceTests(unittest.TestCase):
+    def test_exif_date_with_offset_and_subseconds(self):
+        from photodup import dates
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t) / 'a.jpg'
+            p.write_bytes(exif_jpeg('2021:06:15 10:20:30', '+03:00', '25'))
+            when = dates.exif_taken(str(p))
+            self.assertEqual(when.isoformat(), '2021-06-15T10:20:30.250000+03:00')
+            self.assertEqual(dates.to_ns(when), (1623741630 * 10 ** 9) + 250_000_000)
+            p.write_bytes(exif_jpeg('2021:06:15 10:20:30'))
+            when = dates.exif_taken(str(p))
+            self.assertIsNone(when.tzinfo)                    # local time of this computer
+            self.assertEqual(dates.shooting_date(str(p)).source, 'exif')
+            p.write_bytes(exif_jpeg('0000:00:00 00:00:00'))
+            self.assertIsNone(dates.exif_taken(str(p)))
+
+    def test_video_dates(self):
+        from photodup import dates
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t) / 'v.mp4'
+            seconds = 2082844800 + 1623752430                 # 1904 -> 1970, then 2021-06-15 10:20:30 UTC
+            p.write_bytes(mp4(seconds))
+            self.assertEqual(dates.video_taken(str(p)).isoformat(), '2021-06-15T10:20:30+00:00')
+            p.write_bytes(mp4(seconds, apple='2021-06-15T13:20:30+0300'))
+            when = dates.video_taken(str(p))
+            self.assertEqual(when.isoformat(), '2021-06-15T13:20:30+03:00')
+            self.assertEqual(dates.to_ns(when), 1623752430 * 10 ** 9)
+            p.write_bytes(mp4(0))
+            self.assertIsNone(dates.video_taken(str(p)))
+            self.assertEqual(dates.shooting_date(str(p), use_names=False), None)
+
+    def test_names(self):
+        from photodup.dates import name_taken
+        cases = {'IMG_20230512_141530.jpg': ('2023-05-12 14:15:30', 'name'),
+                 'PXL_20230512_141530123.jpg': ('2023-05-12 14:15:30', 'name'),
+                 '2023-05-12 14.15.30.jpg': ('2023-05-12 14:15:30', 'name'),
+                 'Screenshot_2023-05-12-14-15-30.png': ('2023-05-12 14:15:30', 'name'),
+                 'IMG-20230512-WA0001.jpg': ('2023-05-12 12:00:00', 'name_date'),
+                 'VID_20230230_101010.mp4': None,                   # 30 February
+                 'IMG_1234.JPG': None, 'DSC01234.jpg': None}
+        for name, want in cases.items():
+            got = name_taken(name)
+            self.assertEqual((got.text(), got.source) if got else None, want, name)
+
+
+class DateChangeTests(Base):
+    def test_check_apply_undo(self):
+        from photodup import dates
+        photo = self.write('Trip/a.jpg', exif_jpeg('2021:06:15 10:20:30', '+00:00'))
+        self.write('Backup/a.jpg', photo.read_bytes())                    # a duplicate: its hash is cached
+        self.write('Trip/b.jpg', exif_jpeg('2021:06:15 10:20:30', '+00:00', body=b'other'))
+        self.write('Chat/IMG-20200101-WA0001.jpg', b'\xff\xd8no exif\xff\xd9')
+        self.write('Chat/unknown.jpg', b'\xff\xd8no exif either\xff\xd9')
+        target = 1623752430 * 10 ** 9
+        os.utime(self.root / 'Trip' / 'b.jpg', ns=(target, target))       # already right
+        sid = self.scan()
+        r = dates.check_dates([self.root])
+        by_name = {Path(x['path']).name: x for x in r.rows}
+        self.assertEqual(r.counts(), {'differs': 3, 'same': 1, 'nodate': 1})
+        self.assertEqual(by_name['a.jpg']['target_ns'], target)
+        self.assertEqual(by_name['IMG-20200101-WA0001.jpg']['source'], 'name_date')
+        self.assertEqual(dates.check_dates([self.root], use_names=False).counts()['nodate'], 2)
+        shifted = {Path(x['path']).name: x for x in dates.check_dates([self.root], shift_hours=2).rows}
+        self.assertEqual(shifted['a.jpg']['taken'][-8:], '12:20:30')
+        self.assertEqual(shifted['a.jpg']['target_ns'], target + 2 * 3600 * 10 ** 9)
+        before = os.stat(photo).st_mtime_ns
+        with db.connect(self.db) as con:
+            cached = con.execute('SELECT mtime_ns FROM hash_cache WHERE path=?', (str(photo),)).fetchone()
+        self.assertEqual(cached[0], before)
+
+        result = dates.apply_dates(self.db, [x for x in r.rows if x['state'] == 'differs'])
+        self.assertEqual((result['changed'], result['failed']), (3, 0))
+        self.assertEqual(os.stat(photo).st_mtime_ns, target)
+        if sys.platform == 'win32':
+            self.assertTrue(dates.same_time(dates.created_ns(os.stat(photo)), target))
+        with db.connect(self.db) as con:
+            # caches follow the new times: the next search does not read the file again
+            self.assertEqual(con.execute('SELECT mtime_ns FROM hash_cache WHERE path=?', (str(photo),)).fetchone()[0],
+                             target)
+            self.assertEqual(con.execute('SELECT mtime_ns FROM files WHERE path=? AND scan_id=?',
+                                         (str(photo), sid)).fetchone()[0], target)
+            ops = [dict(b) for b in queries.batches(con)]
+        self.assertEqual([(b['action'], b['files'], b['moved']) for b in ops], [('redate', 3, 3)])
+        self.assertEqual(self.metrics(self.scan())['hash_reads'], 0)
+
+        # a second apply with the old rows: the files changed since the check, nothing happens
+        again = dates.apply_dates(self.db, [by_name['a.jpg']])
+        self.assertEqual((again['changed'], again['failed']), (0, 1))
+
+        undone = actions.undo_batch(self.db, result['batch'])
+        self.assertEqual((undone['restored'], undone['failed']), (3, 0))
+        self.assertEqual(os.stat(photo).st_mtime_ns, before)
+        with db.connect(self.db) as con:
+            self.assertEqual({r['status'] for r in con.execute('SELECT status FROM date_log WHERE batch=?',
+                                                               (result['batch'],))}, {'restored'})
+
+    def test_undo_leaves_files_changed_after(self):
+        from photodup import dates
+        photo = self.write('a.jpg', exif_jpeg('2021:06:15 10:20:30', '+00:00'))
+        result = dates.apply_dates(self.db, dates.check_dates([self.root]).rows)
+        later = 1700000000 * 10 ** 9
+        os.utime(photo, ns=(later, later))                     # edited after the date change
+        undone = actions.undo_batch(self.db, result['batch'])
+        self.assertEqual((undone['restored'], undone['failed']), (0, 1))
+        self.assertEqual(os.stat(photo).st_mtime_ns, later)
+
+    def test_journal_export(self):
+        from photodup import dates
+        self.write('a.jpg', exif_jpeg('2021:06:15 10:20:30', '+00:00'))
+        result = dates.apply_dates(self.db, dates.check_dates([self.root]).rows)
+        out = self.base / 'journal.csv'
+        with db.connect(self.db) as con:
+            n = queries.export_journal_csv(con, out, result['batch'])
+        cells = out.read_text(encoding='utf-8-sig').splitlines()[1].split(';')
+        self.assertEqual(n, 1)
+        self.assertEqual(cells[1:3], ['Смена даты', 'Выполнено'])
+        self.assertTrue(cells[4].startswith('2021-06-15 ') and cells[4].endswith('(EXIF)'), cells[4])
 
 
 if __name__ == '__main__':

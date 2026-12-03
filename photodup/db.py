@@ -75,6 +75,14 @@ MIGRATIONS = {
      path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, ino INTEGER NOT NULL,
      pixel_key TEXT, dhash TEXT, width INTEGER, height INTEGER, taken TEXT, checked_at TEXT NOT NULL);
     ''',
+    3: '''
+    -- «Смена даты»: previous file times, so a batch can be undone from the journal.
+    CREATE TABLE IF NOT EXISTS date_log (
+     id INTEGER PRIMARY KEY, batch TEXT NOT NULL, time TEXT NOT NULL, path TEXT NOT NULL,
+     status TEXT NOT NULL, message TEXT, source TEXT, taken TEXT, new_ns INTEGER,
+     old_created_ns INTEGER, old_modified_ns INTEGER);
+    CREATE INDEX IF NOT EXISTS ix_date_log_batch ON date_log(batch);
+    ''',
 }
 SCHEMA_VERSION = max(MIGRATIONS)
 
