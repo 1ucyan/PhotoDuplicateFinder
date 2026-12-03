@@ -65,7 +65,8 @@ def cmd_scan(args, db):
     p = Progress(args.quiet)
     sid = scan(db, args.roots, args.video, None, p, incremental=not args.full,
                threads=args.threads if args.threads is not None else cfg['threads'],
-               prefilter=not args.no_prefilter, keep_scans=cfg['keep_scans'])
+               prefilter=not args.no_prefilter, keep_scans=cfg['keep_scans'],
+               min_size=args.min_size * 1024 if args.min_size is not None else cfg['min_size'])
     p.done()
     with dbmod.connect(db) as con:
         s = queries.summary(con, sid)
@@ -201,6 +202,8 @@ def build_parser():
     s.add_argument('--full', action='store_true', help='без кеша: перечитать все файлы')
     s.add_argument('--threads', type=int, help='потоков чтения (0 = авто)')
     s.add_argument('--no-prefilter', action='store_true', help='без быстрого отсева по началу и концу файла')
+    s.add_argument('--min-size', type=int, metavar='КБ',
+                   help='не искать среди файлов меньше этого размера в КБ (по умолчанию как в настройках программы)')
     s.set_defaults(func=cmd_scan)
 
     sub.add_parser('history', help='история сканирований').set_defaults(func=cmd_history)

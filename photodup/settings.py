@@ -13,6 +13,10 @@ DEFAULTS = {
     'quarantine_dir': '',      # empty = <drive>\PhotoDuplicateFinder.quarantine
     'companions': True,        # move AAE/XMP/Live Photo MOV together with the photo
     'no_confirm': False,       # remove photos and folders without the confirmation question
+    'min_size': 100 * 1024,    # bytes; smaller files are not searched (icons, previews)
+    'min_size_unit': 'KB',     # how the settings page shows it: KB | MB
+    'font_scale': 100,         # percent of the normal text size
+    'ui': {},                  # window geometry, splitter and column layouts
     'similar_threshold': 6,    # Hamming distance of 64-bit dHash
     'theme': 'system',         # system | light | dark
     'rules': {

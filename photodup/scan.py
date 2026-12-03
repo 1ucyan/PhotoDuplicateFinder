@@ -43,8 +43,12 @@ def resolve_roots(roots):
 
 
 def scan(db, roots, include_video=False, cancel=None, progress=_noop, *, incremental=True,
-         threads=1, prefilter=True, keep_scans=0, _hasher=None):
-    """Run a scan and return its id. threads=0 picks 1 (HDD) or 4 (SSD). _hasher replaces BLAKE3 in tests."""
+         threads=1, prefilter=True, keep_scans=0, min_size=0, _hasher=None):
+    """Run a scan and return its id. threads=0 picks 1 (HDD) or 4 (SSD). _hasher replaces BLAKE3 in tests.
+
+    Files smaller than min_size bytes are not indexed at all. A progress callable with the attribute
+    `wants_work` also receives work=(bytes done, bytes total) for the stages that read files.
+    """
     roots = resolve_roots(roots)
     if not threads:
         from .fsutil import auto_threads
@@ -56,7 +60,7 @@ def scan(db, roots, include_video=False, cancel=None, progress=_noop, *, increme
     exts = PHOTO_EXT | VIDEO_EXT if include_video else PHOTO_EXT
     with exclusive_operation(db), connect(db) as con:
         job = _ScanJob(con, roots, exts, include_video, incremental, algorithm, hasher, make_stop(cancel), progress,
-                       threads=threads, prefilter=prefilter)
+                       threads=threads, prefilter=prefilter, min_size=min_size)
         try:
             job.run()
         except BaseException as e:
@@ -70,10 +74,12 @@ def scan(db, roots, include_video=False, cancel=None, progress=_noop, *, increme
 
 class _ScanJob:
     def __init__(self, con, roots, exts, include_video, incremental, algorithm, hasher, stop, progress, *,
-                 threads, prefilter):
+                 threads, prefilter, min_size=0):
         self.con, self.roots, self.exts = con, roots, exts
         self.incremental, self.algorithm, self.hasher = incremental, algorithm, hasher
         self.stop, self.progress = stop, progress
+        self.wants_work = getattr(progress, 'wants_work', False)
+        self.min_size = max(0, int(min_size or 0))
         self.threads, self.prefilter = threads, prefilter
         self.metrics = dict(hash_hits=0, hash_reads=0, compare_hits=0, compare_reads=0,
                             partial_hits=0, partial_reads=0, identity_hits=0)
@@ -122,6 +128,8 @@ class _ScanJob:
         sql = 'INSERT OR IGNORE INTO files(scan_id,path,size,mtime_ns,ctime_ns,dev,ino) VALUES(?,?,?,?,?,?,?)'
         batch, count = [], 0
         for path, st in iter_files(self.roots, self.exts, self.stop, lambda p, e: self.error(p, 'index', e)):
+            if st.st_size < self.min_size:
+                continue
             batch.append((self.sid, path, *signature(st)))
             count += 1
             if len(batch) >= INDEX_BATCH:
@@ -145,15 +153,26 @@ class _ScanJob:
         return self.con.execute("SELECT * FROM files WHERE scan_id=? AND status='indexed' ORDER BY size,path",
                                 (self.sid,)).fetchall()
 
-    def _hash(self, rows, store, stage, on_result, detail=''):
+    def report(self, stage, i, n, path, done=0, total=0):
+        if self.wants_work and total:
+            self.progress(stage, i, n, path, work=(done, total))
+        else:
+            self.progress(stage, i, n, path)
+
+    def _hash(self, rows, store, stage, on_result, detail='', cost=lambda row: row['size']):
         def failed(row, exc):
             self.error(row['path'], 'hash', exc, row['id'])
+        # Work is counted in bytes: files are sorted by size, so counting files would make the
+        # remaining time look far too short while the large files are still ahead.
+        costs = {r['path']: cost(r) for r in rows}
+        total, done = sum(costs.values()), [0]
 
         def progress(i, n, path):
             if i % COMMIT_EVERY == 0:
                 self.con.commit()
-            self.progress(stage, i, n, path)
-        self.progress(stage, 0, len(rows), detail)
+            done[0] += costs.get(path, 0)
+            self.report(stage, i, n, path, done[0], total)
+        self.report(stage, 0, len(rows), detail, 0, total)
         store.hash_rows(rows, on_result, failed, progress)
         self.con.commit()
 
@@ -166,7 +185,8 @@ class _ScanJob:
         store = HashStore(self.con, self.algorithm, self.hasher, self.stop, incremental=self.incremental,
                           threads=self.threads, partial=True)
         buckets = defaultdict(list)
-        self._hash(large, store, 'Быстрый отсев', lambda row, h: buckets[(row['size'], h)].append(row))
+        self._hash(large, store, 'Быстрый отсев', lambda row, h: buckets[(row['size'], h)].append(row),
+                   cost=lambda row: 2 * PARTIAL_SPAN)
         self.metrics['partial_hits'] += store.hits
         self.metrics['partial_reads'] += store.reads
         keep = list(small)
@@ -203,7 +223,9 @@ class _ScanJob:
         return result
 
     def verify(self, buckets):
-        self.progress('Побайтовая проверка', 0, len(buckets), '')
+        total = sum(size * len(rows) for (size, _), rows in buckets)
+        done = 0
+        self.report('Побайтовая проверка', 0, len(buckets), '', 0, total)
         for i, ((size, h), rows) in enumerate(buckets, 1):
             self.stop()
             try:
@@ -217,7 +239,8 @@ class _ScanJob:
                     self.store_class(size, h, cls)
             if i % COMMIT_EVERY == 0:
                 self.con.commit()
-            self.progress('Побайтовая проверка', i, len(buckets), rows[0]['path'])
+            done += size * len(rows)
+            self.report('Побайтовая проверка', i, len(buckets), rows[0]['path'], done, total)
 
     def classify(self, rows, h):
         """Split a hash bucket into byte-identical classes; separates even true hash collisions."""

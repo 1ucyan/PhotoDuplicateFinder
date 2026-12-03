@@ -1,6 +1,7 @@
 """Read-only queries used by the interface, plus CSV export."""
 import csv
 import json
+import os
 
 _ACTIVE_GROUPS = '''
     FROM duplicate_groups g JOIN group_members m ON m.group_id=g.id JOIN files f ON f.id=m.file_id
@@ -15,16 +16,47 @@ def summary(con, sid):
         FROM (SELECT g.size, COUNT(*) AS copies {_ACTIVE_GROUPS})''', (sid, sid, sid)).fetchone()
 
 
-def group_rows(con, sid, limit=-1, offset=0, pattern=None):
-    """Active groups, biggest waste first. pattern: substring that any member path must contain."""
+GROUP_ORDERS = {
+    'waste': '(COUNT(*)-1)*g.size DESC, g.id',
+    'copies': 'COUNT(*) DESC, (COUNT(*)-1)*g.size DESC, g.id',
+    'name': "pd_name(reference) COLLATE NOCASE, reference COLLATE NOCASE, g.id",
+    'folder': "pd_folder(reference) COLLATE NOCASE, pd_name(reference) COLLATE NOCASE, g.id",
+}
+GROUP_KINDS = ('all', 'photo', 'raw', 'video')
+
+
+def file_kind(path):
+    """'raw', 'video' or 'photo' by the file extension."""
+    from .fsutil import VIDEO_EXT
+    from .imaging import RAW_EXT
+    ext = os.path.splitext(path or '')[1][1:].lower()
+    return 'raw' if ext in RAW_EXT else 'video' if ext in VIDEO_EXT else 'photo'
+
+
+def _register(con):
+    con.create_function('pd_name', 1, lambda p: os.path.basename(p or ''), deterministic=True)
+    con.create_function('pd_folder', 1, lambda p: os.path.dirname(p or ''), deterministic=True)
+    con.create_function('pd_kind', 1, file_kind, deterministic=True)
+
+
+def group_rows(con, sid, limit=-1, offset=0, pattern=None, order='waste', kind='all'):
+    """Active groups. pattern: substring that any member path must contain.
+
+    order: 'waste' (biggest waste first), 'copies', 'name' or 'folder' of the kept file.
+    kind: 'all', 'photo', 'raw' or 'video', judged by the kept file's extension.
+    """
     # SQLite applies LIMIT/OFFSET after ordering, so the UI never materializes all groups.
+    _register(con)
     like = None
     if pattern:
         like = '%' + pattern.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
+    kind = kind if kind in GROUP_KINDS and kind != 'all' else None
     return con.execute(f'''SELECT g.id, g.size, g.blake3, COUNT(*) AS copies,
         MIN(CASE WHEN m.is_reference=1 THEN f.path END) AS reference {_ACTIVE_GROUPS}
         AND (? IS NULL OR SUM(f.path LIKE ? ESCAPE '\\')>0)
-        ORDER BY (COUNT(*)-1)*g.size DESC, g.id LIMIT ? OFFSET ?''', (sid, like, like, limit, offset))
+        AND (? IS NULL OR pd_kind(MIN(CASE WHEN m.is_reference=1 THEN f.path END))=?)
+        ORDER BY {GROUP_ORDERS.get(order, GROUP_ORDERS['waste'])} LIMIT ? OFFSET ?''',
+                       (sid, like, like, kind, kind, limit, offset))
 
 
 def members(con, gid):
@@ -76,6 +108,36 @@ def export_csv(con, sid, path):
             if values[6].startswith(_FORMULA_PREFIXES):  # spreadsheet formula injection via file names
                 values[6] = "'" + values[6]
             w.writerow(values)
+
+
+JOURNAL_STATUS = {'moved': 'Выполнено', 'failed': 'Пропущено', 'pending': 'Не подтверждено',
+                  'restored': 'Возвращено'}
+JOURNAL_HEADER = ['Время', 'Действие', 'Статус', 'Файл', 'Куда перемещён', 'Оставлен файл', 'Сообщение', 'Операция']
+
+
+def _cell(value):
+    text = '' if value is None else str(value)
+    return "'" + text if text.startswith(_FORMULA_PREFIXES) else text   # no formulas from file names
+
+
+def export_journal_csv(con, path, batch=None):
+    """Write file operations to a CSV readable by Excel (UTF-8 BOM, ';'). batch=None: the whole journal.
+
+    Returns the number of rows written.
+    """
+    from .actions import ACTIONS
+    if batch is None:
+        rows = con.execute('SELECT * FROM deletion_log ORDER BY id').fetchall()
+    else:
+        rows = con.execute('SELECT * FROM deletion_log WHERE batch=? ORDER BY id', (batch,)).fetchall()
+    with open(path, 'w', encoding='utf-8-sig', newline='') as f:
+        w = csv.writer(f, delimiter=';')
+        w.writerow(JOURNAL_HEADER)
+        for r in rows:
+            w.writerow([(r['time'] or '')[:19].replace('T', ' '), ACTIONS.get(r['action'], r['action']),
+                        JOURNAL_STATUS.get(r['status'], r['status'])] +
+                       [_cell(r[k]) for k in ('path', 'dest', 'keep_path', 'message')] + [r['batch'] or 'до версии 3'])
+    return len(rows)
 
 
 def latest_complete(con):

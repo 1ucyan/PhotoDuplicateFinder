@@ -1,10 +1,11 @@
 """Pages: similar photos, import check, operations journal, settings."""
 import os
+from datetime import datetime
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QHeaderView, QListWidget,
-                               QListWidgetItem, QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
-                               QVBoxLayout, QWidget)
+from PySide6.QtCore import QStandardPaths, Qt
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QListWidget, QListWidgetItem,
+                               QMenu, QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout,
+                               QWidget)
 
 from .. import actions, queries
 from ..db import connect, exclusive_operation, prune_history, vacuum
@@ -12,19 +13,19 @@ from ..fsutil import QUARANTINE_NAME
 from ..importcheck import copy_missing, import_check
 from ..similar import find_similar
 from .pages_main import Page, action_combo, result_text
+from .theme import FONT_SCALES
 from .widgets import (FolderList, LightTable, PathPicker, PhotoCard, ask, button, confirm_removal, count, date_of,
-                      error, hrow, human, info, label, panel, reveal)
+                      error, hrow, human, info, label, panel, reveal, setup_columns)
 
 
-def _table(headers, stretch=()):
+def _table(ctx, key, headers, left=(), widths=None):
     t = QTableWidget(0, len(headers))
     t.setHorizontalHeaderLabels(headers)
     t.verticalHeader().hide()
     t.setShowGrid(False)
     t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
     t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-    for c in stretch:
-        t.horizontalHeader().setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
+    setup_columns(t, ctx, key, left=left, widths=widths)
     return t
 
 
@@ -32,7 +33,10 @@ def _fill(table, rows):
     table.setRowCount(len(rows))
     for i, values in enumerate(rows):
         for j, v in enumerate(values):
-            table.setItem(i, j, QTableWidgetItem('' if v is None else str(v)))
+            item = QTableWidgetItem('' if v is None else str(v))
+            if len(item.text()) > 30:
+                item.setToolTip(item.text())
+            table.setItem(i, j, item)
 
 
 # --- similar photos ----------------------------------------------------------------------------
@@ -114,9 +118,8 @@ class SimilarPage(Page):
         best = max(c.members, key=lambda m: ((m['width'] or 0) * (m['height'] or 0), m['size']))
         self.cards = []
         for m in c.members:
-            size = f"{m['width']}×{m['height']}, " if m['width'] else ''
-            when = (m['taken'] or '').replace(':', '.', 2) or date_of(m['mtime_ns'])
-            card = PhotoCard(m, self.loader, meta=f"{size}{human(m['size'])}\n{when}")
+            # resolution, shooting date and camera come with the thumbnail, as on the duplicates page
+            card = PhotoCard(m, self.loader, meta=f"{human(m['size'])}, изменён {date_of(m['mtime_ns'])}")
             card.set_role('keep' if m is best else 'copy')
             card.toggled.connect(lambda _: self._update())
             card.keep_requested.connect(self._keep)
@@ -197,7 +200,7 @@ class ImportPage(Page):
         self.root.addWidget(box)
         self.summary = label('', 'Lead', wrap=True)
         self.root.addWidget(self.summary)
-        self.table = _table(['Нет в архиве', 'Размер', 'Изменён'], stretch=(0,))
+        self.table = _table(ctx, 'import', ['Нет в архиве', 'Размер', 'Изменён'], left=(0,), widths={1: 100, 2: 150})
         self.root.addWidget(self.table, 1)
         self.dest = PathPicker('Куда скопировать', 'Папка в архиве для новых снимков')
         self.layout_box = QComboBox()
@@ -250,7 +253,8 @@ class ImportPage(Page):
 
 # --- journal ------------------------------------------------------------------------------------
 
-STATUS = {'moved': 'Выполнено', 'failed': 'Пропущено', 'pending': 'Не подтверждено', 'restored': 'Возвращено'}
+STATUS = queries.JOURNAL_STATUS
+UNITS = {'KB': 1024, 'MB': 1024 * 1024}
 
 
 class JournalPage(Page):
@@ -260,15 +264,22 @@ class JournalPage(Page):
         super().__init__(ctx, loader, nav)
         self.header('Журнал', 'Каждая операция с файлами. Файлы из карантина и жёсткие ссылки можно вернуть '
                               'как было; из корзины — средствами Windows.')
-        self.batches = _table(['Когда', 'Действие', 'Файлов', 'Выполнено', 'Возвращено', 'Пропущено'], stretch=(1,))
+        self.batches = _table(ctx, 'batches', ['Когда', 'Действие', 'Файлов', 'Выполнено', 'Возвращено', 'Пропущено'],
+                              widths={0: 150, 1: 200})
         self.batches.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.batches.setMaximumHeight(240)
         self.batches.itemSelectionChanged.connect(self.show_batch)
         self.root.addWidget(self.batches)
         self.undo_btn = button('Вернуть файлы этой операции', self.undo, 'Primary')
         self.quarantine_btn = button('Открыть папку карантина', self.open_quarantine)
-        self.root.addWidget(hrow(self.quarantine_btn, None, self.undo_btn))
-        self.entries = _table(['Статус', 'Файл', 'Куда', 'Оставлен', 'Сообщение'], stretch=(1, 4))
+        self.export_btn = button('Экспорт в CSV')
+        menu = QMenu(self.export_btn)
+        menu.addAction('Весь журнал…', lambda: self.export(False))
+        self.export_selected = menu.addAction('Только выбранную операцию…', lambda: self.export(True))
+        self.export_btn.setMenu(menu)
+        self.root.addWidget(hrow(self.quarantine_btn, self.export_btn, None, self.undo_btn))
+        self.entries = _table(ctx, 'entries', ['Статус', 'Файл', 'Куда', 'Оставлен', 'Сообщение'], left=(1, 2, 3),
+                              widths={0: 130, 4: 260})
         self.root.addWidget(self.entries, 1)
         self.busy_widgets += [self.undo_btn]
         self.rows = []
@@ -313,6 +324,27 @@ class JournalPage(Page):
     def busy_changed(self, busy):
         self.show_batch()
 
+    def export(self, selected):
+        b = self._current() if selected else None
+        if selected and not (b and b['batch']):
+            info(self, 'Экспорт журнала', 'Выберите операцию в верхней таблице.')
+            return
+        stamp = datetime.now().strftime('%Y-%m-%d')
+        when = (b['started'] or '')[:16].replace('T', ' ').replace(':', '-') if b else ''
+        name = f'Операция {when}.csv' if b else f'Журнал операций {stamp}.csv'
+        start = os.path.join(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation), name)
+        path, _ = QFileDialog.getSaveFileName(self, 'Сохранить журнал', start, 'CSV для Excel (*.csv)')
+        if not path:
+            return
+        try:
+            with self.ctx.db_connect() as con:
+                n = queries.export_journal_csv(con, path, b['batch'] if b else None)
+        except OSError as e:
+            error(self, f'Не удалось сохранить файл: {e}')
+            return
+        info(self, 'Журнал сохранён', f"{count(n, 'запись', 'записи', 'записей')}:\n{path}\n\n"
+                                      'Файл открывается в Excel: разделитель — точка с запятой, кодировка UTF-8.')
+
     def undo(self):
         b = self._current()
         if not b or not ask(self, 'Вернуть файлы', f"Вернуть файлы операции от {b['started'][:16].replace('T', ' ')}?"
@@ -353,6 +385,13 @@ class SettingsPage(Page):
         self.theme.currentIndexChanged.connect(self._theme)
         lay.addWidget(self._row('Оформление', self.theme))
 
+        self.font_scale = QComboBox()
+        for pct in FONT_SCALES:
+            self.font_scale.addItem('Обычный' if pct == 100 else f'{pct} %', pct)
+        self.font_scale.setCurrentIndex(max(0, self.font_scale.findData(cfg['font_scale'])))
+        self.font_scale.currentIndexChanged.connect(lambda: ctx.save(font_scale=self.font_scale.currentData()))
+        lay.addWidget(self._row('Размер шрифта', self.font_scale))
+
         self.threads = QComboBox()
         for n, title in ((0, 'Автоматически'), (1, '1, для обычного жёсткого диска'), (2, '2'),
                          (4, '4, для SSD'), (8, '8, для быстрого NVMe')):
@@ -360,6 +399,21 @@ class SettingsPage(Page):
         self.threads.setCurrentIndex(max(0, self.threads.findData(cfg['threads'])))
         self.threads.currentIndexChanged.connect(lambda: ctx.save(threads=self.threads.currentData()))
         lay.addWidget(self._row('Одновременное чтение файлов', self.threads))
+
+        unit = cfg.get('min_size_unit') if cfg.get('min_size_unit') in UNITS else 'KB'
+        self.min_size = QSpinBox()
+        self.min_size.setRange(0, 1024 * 1024)
+        self.min_size.setKeyboardTracking(False)       # saved when Enter is pressed or the field is left
+        self.min_size.setSpecialValueText('Искать все файлы')
+        self.min_size.setValue(int(cfg['min_size'] // UNITS[unit]))
+        self.min_unit = QComboBox()
+        for key, title in (('KB', 'КБ'), ('MB', 'МБ')):
+            self.min_unit.addItem(title, key)
+        self.min_unit.setCurrentIndex(self.min_unit.findData(unit))
+        self.min_size.valueChanged.connect(self._min_size)
+        self.min_unit.currentIndexChanged.connect(self._min_size)
+        row = hrow(self.min_size, self.min_unit, None)
+        lay.addWidget(self._row('Минимальный размер файла: не искать среди файлов меньше', row))
 
         self.keep = QSpinBox()
         self.keep.setRange(0, 200)
@@ -414,11 +468,20 @@ class SettingsPage(Page):
     def activate(self):
         self.db_size.setText(f'Размер: {human(queries.database_size(self.ctx.db))}. Расположение: {self.ctx.db}')
 
+    def _min_size(self, *_):
+        unit = self.min_unit.currentData()
+        self.ctx.save(min_size=self.min_size.value() * UNITS[unit], min_size_unit=unit)
+
     def _theme(self):
         # The main window applies the theme when settings change (it also keeps its corner menu in step).
         self.ctx.save(theme=self.theme.currentData())
 
     def _settings_changed(self):
+        j = self.font_scale.findData(self.ctx.cfg['font_scale'])
+        if j >= 0 and j != self.font_scale.currentIndex():
+            self.font_scale.blockSignals(True)
+            self.font_scale.setCurrentIndex(j)
+            self.font_scale.blockSignals(False)
         i = self.theme.findData(self.ctx.cfg['theme'])
         if i >= 0 and i != self.theme.currentIndex():
             self.theme.blockSignals(True)

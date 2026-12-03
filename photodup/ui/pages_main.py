@@ -1,16 +1,16 @@
 """Pages: scanning and per-group review."""
 import os
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer
+from PySide6.QtCore import QAbstractTableModel, QByteArray, QModelIndex, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QHeaderView, QLineEdit, QMenu,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QLineEdit, QMenu,
                                QSizePolicy, QSplitter, QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout,
                                QWidget)
 
 from .. import actions, queries
 from ..scan import scan
 from .widgets import (FolderList, LightTable, PhotoCard, button, confirm_removal, copy_text, count, date_of,
-                      error, hrow, human, info, label, open_file, panel, reveal)
+                      error, hrow, human, info, label, open_file, panel, reveal, setup_columns)
 
 ACTION_ITEMS = list(actions.ACTIONS.items())
 
@@ -31,9 +31,7 @@ class Page(QWidget):
     def header(self, title, lead=None):
         self.root.addWidget(label(title, 'H1'))
         if lead:
-            w = label(lead, 'Muted', wrap=True)
-            w.setMaximumWidth(760)
-            self.root.addWidget(w)
+            self.root.addWidget(label(lead, 'Muted', wrap=True))   # wraps at the window width
 
     def _busy(self, busy):
         for w in self.busy_widgets:
@@ -101,6 +99,10 @@ class ScanPage(Page):
         self.prefilter.setChecked(ctx.cfg['prefilter'])
         for cb in (self.video, self.cache, self.prefilter):
             lay.addWidget(cb)
+        self.min_hint = label('', 'Hint')
+        lay.addWidget(self.min_hint)
+        ctx.settings_changed.connect(self._min_hint)
+        self._min_hint()
         self.start = button('Найти дубликаты', self.run, 'Primary')
         lay.addWidget(hrow(self.start, None))
         self._no_stretch(box)
@@ -124,7 +126,7 @@ class ScanPage(Page):
         self.errors_title = label('Ошибки и пропуски', 'H2')
         self.errors = QTableWidget(0, 3)
         self.errors.setHorizontalHeaderLabels(['Этап', 'Файл или папка', 'Причина'])
-        self.errors.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        setup_columns(self.errors, ctx, 'errors', left=(1,), widths={0: 110, 2: 360})
         self.errors.verticalHeader().hide()
         self.errors.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.errors.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -147,6 +149,11 @@ class ScanPage(Page):
         ctx.scan_changed.connect(self.refresh)
         ctx.data_changed.connect(self.refresh)
         self.refresh()
+
+    def _min_hint(self):
+        n = self.ctx.cfg['min_size']
+        self.min_hint.setText(f'Файлы меньше {human(n)} не просматриваются. Изменить можно в настройках.' if n
+                              else 'Просматриваются файлы любого размера. Минимальный размер задаётся в настройках.')
 
     @staticmethod
     def _no_stretch(box):
@@ -222,7 +229,7 @@ class ScanPage(Page):
 
         def job(cancel, progress):
             return scan(db, roots, video, cancel, progress, incremental=inc, threads=cfg['threads'],
-                        prefilter=pre, keep_scans=cfg['keep_scans'])
+                        prefilter=pre, keep_scans=cfg['keep_scans'], min_size=cfg['min_size'])
 
         def failed(e):
             self._reload_latest()
@@ -301,10 +308,12 @@ class GroupsModel(QAbstractTableModel):
         super().__init__()
         self.ctx = ctx
         self.rows, self.more, self.sid, self.pattern = [], False, None, None
+        self.order, self.kind = 'waste', 'all'
 
-    def reset(self, sid, pattern=None):
+    def reset(self, sid, pattern=None, order='waste', kind='all'):
         self.beginResetModel()
         self.rows, self.sid, self.pattern, self.more = [], sid, pattern or None, sid is not None
+        self.order, self.kind = order or 'waste', kind or 'all'
         self.endResetModel()
         if self.more:
             self.fetchMore(QModelIndex())
@@ -326,8 +335,6 @@ class GroupsModel(QAbstractTableModel):
             return (r['copies'], human(r['size'] * (r['copies'] - 1)), os.path.basename(r['reference'] or ''))[index.column()]
         if role == Qt.ItemDataRole.ToolTipRole:
             return r['reference']
-        if role == Qt.ItemDataRole.TextAlignmentRole and index.column() < 2:
-            return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         return None
 
     def canFetchMore(self, parent=QModelIndex()):
@@ -335,7 +342,8 @@ class GroupsModel(QAbstractTableModel):
 
     def fetchMore(self, parent=QModelIndex()):
         with self.ctx.db_connect() as con:
-            new = [dict(r) for r in queries.group_rows(con, self.sid, self.PAGE, len(self.rows), self.pattern)]
+            new = [dict(r) for r in queries.group_rows(con, self.sid, self.PAGE, len(self.rows), self.pattern,
+                                                        self.order, self.kind)]
         self.more = len(new) == self.PAGE
         if new:
             self.beginInsertRows(QModelIndex(), len(self.rows), len(self.rows) + len(new) - 1)
@@ -374,6 +382,21 @@ class GroupsPage(Page):
         self._search_timer.timeout.connect(self.reload)
         self.search.textChanged.connect(self._search_timer.start)
         ll.addWidget(self.search)
+        self.order = QComboBox()
+        for key, title in (('waste', 'Сначала больше лишнего'), ('copies', 'Сначала больше копий'),
+                           ('name', 'По имени файла'), ('folder', 'По папке')):
+            self.order.addItem(title, key)
+        self.order.setToolTip('Порядок групп')
+        self.kind = QComboBox()
+        for key, title in (('all', 'Все файлы'), ('photo', 'Фото'), ('raw', 'RAW'), ('video', 'Видео')):
+            self.kind.addItem(title, key)
+        self.kind.setToolTip('Какие группы показывать')
+        ui = ctx.cfg.get('ui', {})
+        self.order.setCurrentIndex(max(0, self.order.findData(ui.get('groups_order', 'waste'))))
+        self.kind.setCurrentIndex(max(0, self.kind.findData(ui.get('groups_kind', 'all'))))
+        self.order.currentIndexChanged.connect(self.reload)
+        self.kind.currentIndexChanged.connect(self.reload)
+        ll.addWidget(hrow(self.order, self.kind, stretch_at=0))
         self.model = GroupsModel(ctx)
         self.table = QTableView()
         self.table.setModel(self.model)
@@ -381,10 +404,7 @@ class GroupsPage(Page):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.verticalHeader().hide()
         self.table.setShowGrid(False)
-        h = self.table.horizontalHeader()
-        h.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        h.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        h.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        setup_columns(self.table, ctx, 'groups', left=(2,), widths={0: 70, 1: 90})
         self.table.selectionModel().currentRowChanged.connect(lambda cur, prev: self.show_group())
         ll.addWidget(self.table, 1)
         split.addWidget(left)
@@ -406,9 +426,15 @@ class GroupsPage(Page):
         self.table_view = LightTable('Выберите группу слева.')
         rl.addWidget(self.table_view, 1)
         split.addWidget(right)
-        split.setStretchFactor(0, 2)
-        split.setStretchFactor(1, 5)
-        split.setSizes([360, 900])
+        # The list keeps its width when the window is resized; the previews take the change.
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.setCollapsible(0, False)
+        split.setSizes([380, 900])
+        self.split = split
+        saved = ctx.cfg.get('ui', {}).get('groups_split')
+        if saved:
+            split.restoreState(QByteArray.fromBase64(saved.encode('ascii')))
         self.root.addWidget(split, 1)
         self.busy_widgets += [self.remove_marked, self.remove_all]
         self.delete_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Delete), self)
@@ -428,7 +454,7 @@ class GroupsPage(Page):
                 except ValueError as e:
                     self.banner.setText(str(e))
         self.banner.setVisible(self.ctx.sid is not None and not self.can_delete)
-        self.model.reset(self.ctx.sid, self.search.text().strip())
+        self.model.reset(self.ctx.sid, self.search.text().strip(), self.order.currentData(), self.kind.currentData())
         row = self.model.row_of(keep_gid) if keep_gid is not None else -1
         if self.model.rowCount():
             self.table.setCurrentIndex(self.model.index(row if row >= 0 else 0, 0))
@@ -436,9 +462,16 @@ class GroupsPage(Page):
             self.gid = None
             self.cards = []
             self.table_view.set_cards([])
-            self.group_title.setText('Дубликатов нет' if self.ctx.sid else 'Поиск ещё не выполнялся')
+            filtered = self.search.text().strip() or self.kind.currentData() != 'all'
+            self.group_title.setText('Поиск ещё не выполнялся' if not self.ctx.sid else
+                                     'Нет групп, подходящих под поиск и фильтр' if filtered else 'Дубликатов нет')
             self.group_meta.setText('')
             self._update_buttons()
+
+    def ui_state(self):
+        """What GroupsPage remembers between runs (saved by the main window on exit)."""
+        return {'groups_split': bytes(self.split.saveState().toBase64()).decode('ascii'),
+                'groups_order': self.order.currentData(), 'groups_kind': self.kind.currentData()}
 
     def show_group(self):
         idx = self.table.currentIndex()

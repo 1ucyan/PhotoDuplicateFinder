@@ -610,5 +610,92 @@ class BuildTrimTests(unittest.TestCase):
         self.assertEqual(self.mod.trim(toc), toc[:1])
 
 
+def _tiff_with_preview(jpeg, orientation=6):
+    """A minimal TIFF-based 'RAW': IFD0 with orientation and an embedded JPEG preview (0x201/0x202)."""
+    entries = [(0x112, 3, 1, orientation), (0x201, 4, 1, 0), (0x202, 4, 1, len(jpeg))]
+    ifd_size = 2 + 12 * len(entries) + 4
+    offset = 8 + ifd_size
+    entries[1] = (0x201, 4, 1, offset)
+    out = b'II*\x00' + struct.pack('<I', 8) + struct.pack('<H', len(entries))
+    for tag, typ, cnt, val in entries:
+        out += struct.pack('<HHII', tag, typ, cnt, val)
+    return out + struct.pack('<I', 0) + jpeg
+
+
+class PreviewAndViewTests(Base):
+    def test_raw_preview_is_found_and_rotated(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest('Pillow is not installed')
+        from photodup import imaging
+        buf = io.BytesIO()
+        Image.new('RGB', (64, 32), (200, 30, 30)).save(buf, 'JPEG')
+        raw = self.write('cam/IMG_1.NEF', _tiff_with_preview(buf.getvalue()))
+        self.assertEqual(imaging.embedded_jpeg(str(raw)), buf.getvalue())
+        img, facts = imaging.preview(str(raw), (100, 100))
+        self.assertEqual(img.size, (32, 64))          # orientation 6: rotated to portrait
+
+    def test_photo_facts(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest('Pillow is not installed')
+        from photodup import imaging
+        im = Image.new('RGB', (80, 60))
+        exif = Image.Exif()
+        exif[271], exif[272] = 'Canon', 'Canon EOS R6'
+        exif[306] = '2024:05:12 14:02:33'
+        path = self.root / 'a.jpg'
+        im.save(path, exif=exif)
+        img, facts = imaging.preview(str(path), (40, 40))
+        self.assertEqual(facts, {'resolution': (80, 60), 'taken': '2024:05:12 14:02:33', 'camera': 'Canon EOS R6'})
+        self.assertEqual(img.size, (40, 30))
+
+    def test_min_size_skips_small_files(self):
+        self.write('a/small.jpg', b'x' * 100)
+        self.write('b/small.jpg', b'x' * 100)
+        self.write('a/big.jpg', b'y' * 3000)
+        self.write('b/big.jpg', b'y' * 3000)
+        sid = self.scan(min_size=1024)
+        self.assertEqual((self.summary(sid)['files'], self.summary(sid)['groups']), (2, 1))
+
+    def test_group_order_and_kind(self):
+        self.write('a/zz.jpg', b'1' * 10)
+        self.write('b/zz.jpg', b'1' * 10)
+        self.write('c/zz.jpg', b'1' * 10)
+        self.write('a/aa.dng', b'2' * 40)
+        self.write('b/aa.dng', b'2' * 40)
+        sid = self.scan()
+        with db.connect(self.db) as con:
+            names = lambda **kw: [Path(r['reference']).name for r in queries.group_rows(con, sid, **kw)]
+            self.assertEqual(names(), ['aa.dng', 'zz.jpg'])          # more waste first
+            self.assertEqual(names(order='copies'), ['zz.jpg', 'aa.dng'])
+            self.assertEqual(names(order='name'), ['aa.dng', 'zz.jpg'])
+            self.assertEqual(names(kind='raw'), ['aa.dng'])
+            self.assertEqual(names(kind='photo'), ['zz.jpg'])
+            self.assertEqual(names(kind='video'), [])
+
+    def test_journal_csv(self):
+        self.write('a/x.jpg', b'same')
+        self.write('b/=x.jpg', b'same')
+        sid = self.scan()
+        gid, members = self.first_group(sid)
+        keeper = next(m for m in members if m['is_reference'])
+        copy = next(m for m in members if not m['is_reference'])
+        actions.trash_duplicates(self.db, sid, gid, [copy['id']], expected_keeper=keeper['id'],
+                                 action='quarantine', quarantine_dir=str(self.base / 'q'))
+        out = self.base / 'journal.csv'
+        with db.connect(self.db) as con:
+            n = queries.export_journal_csv(con, out)
+        rows = out.read_text(encoding='utf-8-sig').splitlines()
+        self.assertEqual(n, 1)
+        self.assertEqual(rows[0].split(';'), queries.JOURNAL_HEADER)
+        cells = rows[1].split(';')
+        self.assertEqual(cells[1:3], ['В карантин', 'Выполнено'])
+        self.assertEqual(cells[3], copy['path'])
+        self.assertEqual(queries._cell('=SUM(A1)'), "'=SUM(A1)")      # no formulas from file names
+
+
 if __name__ == '__main__':
     unittest.main()

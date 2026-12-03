@@ -3,7 +3,7 @@ import os
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QBrush, QColor
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QHeaderView, QListWidget, QListWidgetItem,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QListWidget, QListWidgetItem,
                                QScrollArea, QSplitter, QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
 
@@ -12,7 +12,7 @@ from ..folders import folder_overlaps, folder_removal, remove_empty_folders
 from ..plan import CRITERIA, Rules, build_plan, plan_items
 from . import theme
 from .pages_main import Page, action_combo, result_text
-from .widgets import ColumnBar, FolderList, button, confirm_removal, count, error, hrow, human, info, label, panel, reveal
+from .widgets import ColumnBar, FolderList, setup_columns, button, confirm_removal, count, error, hrow, human, info, label, panel, reveal
 
 SHOW_GROUPS = 1500
 
@@ -70,7 +70,7 @@ class PlanPage(Page):
         rl.addWidget(self.summary)
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(['Файл', 'Папка', 'Размер'])
-        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        setup_columns(self.tree, ctx, 'plan', left=(0, 1), widths={2: 100})
         self.tree.setUniformRowHeights(True)
         self.tree.itemDoubleClicked.connect(lambda item, col: item.toolTip(0) and reveal(item.toolTip(0)))
         rl.addWidget(self.tree, 1)
@@ -206,9 +206,7 @@ class FoldersPage(Page):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        h = self.table.horizontalHeader()
-        h.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        h.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        setup_columns(self.table, ctx, 'folders', left=(0, 1), widths={2: 100, 3: 100, 4: 100})
         self.table.itemSelectionChanged.connect(self._selection)
         self.table.itemDoubleClicked.connect(
             lambda item: reveal(self.rows[item.row()].other if item.column() == 1 else self.rows[item.row()].folder))
@@ -254,8 +252,6 @@ class FoldersPage(Page):
                 item = QTableWidgetItem(v)
                 if j < 2:
                     item.setToolTip(v)
-                else:
-                    item.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
                 self.table.setItem(i, j, item)
         self._selection()
 

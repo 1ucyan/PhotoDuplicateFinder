@@ -7,15 +7,16 @@ import traceback
 from collections import OrderedDict
 from datetime import datetime
 
-from PySide6.QtCore import QObject, QPoint, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import (QByteArray, QEvent, QObject, QPoint, QRunnable, QSize, Qt, QThreadPool, QTimer,
+                            Signal)
 from PySide6.QtGui import QAction, QFontMetrics, QImage, QPixmap
-from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-                               QListWidget, QMenu, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
+                               QLabel, QListWidget, QMenu, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+                               QStyledItemDelegate, QVBoxLayout, QWidget)
 
 from .. import db as dbmod, settings
 from ..fsutil import Cancelled
-from ..imaging import make_thumbnail
+from ..imaging import preview
 
 
 # --- formatting -------------------------------------------------------------------------------
@@ -192,7 +193,7 @@ def copy_text(text):
 # --- application context and background tasks ----------------------------------------------
 
 class _Bridge(QObject):
-    progress = Signal(str, int, int, str)
+    progress = Signal(str, int, int, str, object)
     finished = Signal(object, object, object)   # outcome, value, callbacks
 
 
@@ -201,7 +202,7 @@ class Context(QObject):
     scan_changed = Signal()
     settings_changed = Signal()
     busy_changed = Signal(bool)
-    progress = Signal(str, int, int, str)
+    progress = Signal(str, int, int, str, object)    # stage, i, n, path, work: (bytes done, bytes total) or None
     data_changed = Signal()          # files were moved: pages reload what they show
 
     def __init__(self, db):
@@ -242,12 +243,13 @@ class Context(QObject):
         bridge = self._bridge
         last = [0.0]
 
-        def progress(stage, i, n, path):
+        def progress(stage, i, n, path, work=None):
             import time
             t = time.monotonic()
             if t - last[0] > 0.08 or i in (0, n):
                 last[0] = t
-                bridge.progress.emit(stage, int(i), int(n), str(path))
+                bridge.progress.emit(stage, int(i), int(n), str(path), work)
+        progress.wants_work = True        # the scan then reports bytes, for speed and remaining time
 
         def worker():
             try:
@@ -276,6 +278,41 @@ class Context(QObject):
             on_error(None)
 
 
+def duration(seconds):
+    """'меньше минуты', '7 мин', '1 ч 05 мин'."""
+    seconds = int(seconds)
+    if seconds < 60:
+        return 'меньше минуты'
+    minutes = (seconds + 30) // 60
+    return f'{minutes} мин' if minutes < 60 else f'{minutes // 60} ч {minutes % 60:02d} мин'
+
+
+class Rate:
+    """Speed and remaining time of the current stage, smoothed over the last ~20 seconds.
+
+    The estimate appears only after a few seconds of a stage, so it does not jump around at start.
+    """
+    WINDOW, SETTLE = 20.0, 4.0
+
+    def __init__(self):
+        self.stage, self.samples, self.started = None, [], 0.0
+
+    def update(self, stage, done, total):
+        import time
+        now = time.monotonic()
+        if stage != self.stage or (self.samples and done < self.samples[-1][1]):
+            self.stage, self.samples, self.started = stage, [], now
+        self.samples.append((now, done))
+        while len(self.samples) > 2 and now - self.samples[0][0] > self.WINDOW:
+            self.samples.pop(0)
+        t0, d0 = self.samples[0]
+        if now - self.started < self.SETTLE or now - t0 < 1.0 or done <= d0:
+            return None, None
+        speed = (done - d0) / (now - t0)
+        left = (total - done) / speed if total and total > done else None
+        return speed, left
+
+
 class TaskBar(QFrame):
     def __init__(self, ctx):
         super().__init__()
@@ -296,12 +333,14 @@ class TaskBar(QFrame):
         lay.addWidget(self.bar)
         lay.addWidget(self.detail, 1)
         lay.addWidget(self.stop)
+        self.rate = Rate()
         self.hide()
         ctx.busy_changed.connect(self._busy)
         ctx.progress.connect(self._progress)
 
     def _busy(self, busy):
         self.setVisible(busy)
+        self.rate = Rate()
         self.title.setText(self.ctx.task_title)
         self.stop.setEnabled(True)
         self.stop.setText('Остановить')
@@ -313,7 +352,7 @@ class TaskBar(QFrame):
         self.stop.setEnabled(False)
         self.stop.setText('Останавливаю…')
 
-    def _progress(self, stage, i, n, path):
+    def _progress(self, stage, i, n, path, work=None):
         if n:
             self.bar.setRange(0, n)
             self.bar.setValue(i)
@@ -321,6 +360,12 @@ class TaskBar(QFrame):
         else:
             self.bar.setRange(0, 0)
             text = f'{stage}: {i:,}'.replace(',', ' ')
+        done, total = work if work else (i, n)
+        speed, left = self.rate.update(stage, done, total)
+        if work and speed:
+            text += f', {human(speed)}/с'
+        if left is not None:
+            text += f', осталось {duration(left)}'
         tail = os.path.basename(path) if path and os.sep in path else path
         fm = QFontMetrics(self.detail.font())
         self.detail.setText(fm.elidedText(f'{text}   {tail}', Qt.TextElideMode.ElideMiddle, max(100, self.detail.width())))
@@ -336,18 +381,22 @@ class _ThumbJob(QRunnable):
     def run(self):
         if self.generation != self.loader.generation:
             return  # the page moved on; skip stale work
+        facts = {}
         try:
-            pil = make_thumbnail(self.path, (self.size, self.size))
-            data = pil.tobytes('raw', 'RGB')
-            img = QImage(data, pil.width, pil.height, 3 * pil.width, QImage.Format.Format_RGB888).copy()
+            pil, facts = preview(self.path, (self.size, self.size))
+            if pil is None:
+                img = QImage()
+            else:
+                data = pil.tobytes('raw', 'RGB')
+                img = QImage(data, pil.width, pil.height, 3 * pil.width, QImage.Format.Format_RGB888).copy()
         except Exception:
             img = QImage()
-        self.loader.ready.emit(self.path, self.size, img)
+        self.loader.ready.emit(self.path, self.size, img, facts)
 
 
 class ThumbLoader(QObject):
     """Decodes thumbnails on a small thread pool; keeps the last few hundred in memory."""
-    ready = Signal(str, int, QImage)
+    ready = Signal(str, int, QImage, object)      # path, size, image, facts (resolution, taken, camera)
 
     def __init__(self, limit=300):
         super().__init__()
@@ -366,17 +415,36 @@ class ThumbLoader(QObject):
         key = (path, size)
         if key in self.cache:
             self.cache.move_to_end(key)
-            self.ready.emit(path, size, self.cache[key])
+            self.ready.emit(path, size, *self.cache[key])
             return
         self.pool.start(_ThumbJob(self, path, size, self.generation))
 
-    def _store(self, path, size, img):
-        self.cache[(path, size)] = img
+    def _store(self, path, size, img, facts):
+        self.cache[(path, size)] = (img, facts)
         while len(self.cache) > self.limit:
             self.cache.popitem(last=False)
 
 
 # --- photo cards on a light table ------------------------------------------------------------
+
+def facts_text(facts):
+    """Two short lines: '4032 × 3024, снято 12.05.2023 14:02' and the camera."""
+    first = []
+    if facts.get('resolution'):
+        w, h = facts['resolution']
+        first.append(f'{w} × {h}')
+    taken = facts.get('taken')
+    if taken:
+        try:
+            d, t = taken.split(' ')[0].split(':'), taken.split(' ')[1][:5]
+            first.append(f'снято {d[2]}.{d[1]}.{d[0]} {t}')
+        except (IndexError, ValueError):
+            pass
+    lines = [', '.join(first)] if first else []
+    if facts.get('camera'):
+        lines.append(facts['camera'])
+    return '\n'.join(lines)
+
 
 class PhotoCard(QFrame):
     """A photo with its name, folder and facts. role: 'keep', 'remove' or 'copy'."""
@@ -385,8 +453,9 @@ class PhotoCard(QFrame):
 
     THUMB = 196
 
-    def __init__(self, data, loader, *, meta='', removable=True):
+    def __init__(self, data, loader, *, meta='', removable=True, facts=True):
         super().__init__()
+        self.show_facts = facts
         self.setObjectName('Card')
         self.data, self.loader, self.removable = data, loader, removable
         self.path = data['path']
@@ -413,8 +482,12 @@ class PhotoCard(QFrame):
         self.folder = label('', 'CardMeta')
         self.meta = label(meta, 'CardMeta')
         self.meta.setWordWrap(True)
+        self.facts = label('', 'CardMeta')       # resolution, shooting date, camera: filled with the thumbnail
+        self.facts.setWordWrap(True)
+        self.facts.hide()
         lay.addWidget(self.folder)
         lay.addWidget(self.meta)
+        lay.addWidget(self.facts)
         fm = QFontMetrics(self.font())
         self.name.setText(fm.elidedText(os.path.basename(self.path), Qt.TextElideMode.ElideMiddle, self.THUMB - 70))
         self.folder.setText(fm.elidedText(os.path.dirname(self.path), Qt.TextElideMode.ElideLeft, self.THUMB))
@@ -422,10 +495,13 @@ class PhotoCard(QFrame):
         loader.ready.connect(self._thumb)
         loader.request(self.path, self.THUMB)
 
-    def _thumb(self, path, size, img):
+    def _thumb(self, path, size, img, facts=None):
         if path != self.path or size != self.THUMB:
             return
         try:
+            if self.show_facts and facts:
+                self.facts.setText(facts_text(facts))
+                self.facts.setVisible(True)
             if img.isNull():
                 self.image.setText('Нет миниатюры')
                 return
@@ -517,6 +593,82 @@ class LightTable(QFrame):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         QTimer.singleShot(0, self._reflow)
+
+
+# --- tables: resizable columns, alignment, remembered layout ---------------------------------
+
+class AlignDelegate(QStyledItemDelegate):
+    """Paths and file names on the left, every other value centred."""
+
+    def __init__(self, parent, left_columns):
+        super().__init__(parent)
+        self.left = frozenset(left_columns)
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        horizontal = Qt.AlignmentFlag.AlignLeft if index.column() in self.left else Qt.AlignmentFlag.AlignHCenter
+        option.displayAlignment = horizontal | Qt.AlignmentFlag.AlignVCenter
+
+
+LAYOUTS = {}        # column layout key -> header, saved when the window closes
+
+
+class _FirstFill(QObject):
+    """Once the table first gets its width, the path columns share the room left by the others."""
+
+    def __init__(self, view, header, left):
+        super().__init__(view)
+        self.view, self.header, self.left = view, header, list(left)
+        view.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.Show) and self.view.viewport().width() > 300:
+            fixed = sum(self.header.sectionSize(c) for c in range(self.header.count()) if c not in self.left)
+            room = self.view.viewport().width() - fixed - 2
+            if self.left and room > 120 * len(self.left):
+                for c in self.left:
+                    self.header.resizeSection(c, room // len(self.left))
+            self.view.removeEventFilter(self)
+        return False
+
+
+def setup_columns(view, ctx, key, left=(), widths=None):
+    """Every column can be widened or narrowed by dragging its header edge; the layout is restored.
+
+    left: columns with paths or file names (aligned left, elided in the middle); others are centred.
+    widths: starting widths of the other columns, by index (110 px by default).
+    """
+    header = view.horizontalHeader() if hasattr(view, 'horizontalHeader') else view.header()
+    n = header.count()
+    header.setStretchLastSection(False)
+    header.setMinimumSectionSize(44)
+    header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
+    for c in range(n):
+        header.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+        header.resizeSection(c, (widths or {}).get(c, 280 if c in left else 110))
+    view.setItemDelegate(AlignDelegate(view, left))
+    view.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+    key = f'{key}/{n}'
+    LAYOUTS[key] = header
+    saved = ctx.cfg.get('ui', {}).get('columns', {}).get(key)
+    if saved:
+        header.restoreState(QByteArray.fromBase64(saved.encode('ascii')))
+        for c in range(header.count()):              # an old state must not bring back fixed columns
+            header.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+    else:
+        _FirstFill(view, header, left)
+    return header
+
+
+def saved_layouts():
+    """{key: base64 header state} of every table set up with setup_columns."""
+    out = {}
+    for key, header in list(LAYOUTS.items()):
+        try:
+            out[key] = bytes(header.saveState().toBase64()).decode('ascii')
+        except RuntimeError:                          # the table no longer exists
+            LAYOUTS.pop(key, None)
+    return out
 
 
 class ColumnBar(QWidget):

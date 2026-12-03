@@ -158,13 +158,32 @@ def _set_color_scheme(mode):
         pass
 
 
-def apply(app, mode):
+_scale = 1.0
+FONT_SCALES = (90, 100, 110, 125, 140, 160)
+
+
+def scale():
+    """Current text size factor (1.0 = normal)."""
+    return _scale
+
+
+def scaled_pt(text, factor):
+    """Every 'Npt' in a style sheet or HTML multiplied by factor."""
+    import re
+    return re.sub(r'(\d+(?:\.\d+)?)pt', lambda m: f'{float(m.group(1)) * factor:.2f}pt', text)
+
+
+def apply(app, mode, font_scale=None):
+    """Theme and text size for the whole application. font_scale: percent; None keeps the current one."""
+    global _scale
     from PySide6.QtGui import QColor, QFont, QPalette
+    if font_scale is not None:
+        _scale = max(0.7, min(2.0, float(font_scale) / 100))
     _set_color_scheme(mode)                 # before tokens(): 'system' must read the real Windows value
     t = tokens(mode)
     font = QFont()
     font.setFamilies(FONT_FAMILIES)
-    font.setPointSizeF(10)
+    font.setPointSizeF(10 * _scale)
     app.setFont(font)
     pal = QPalette()
     for role, key in ((QPalette.ColorRole.Window, 'bg'), (QPalette.ColorRole.Base, 'surface'),
@@ -175,5 +194,5 @@ def apply(app, mode):
                       (QPalette.ColorRole.ToolTipBase, 'surface'), (QPalette.ColorRole.ToolTipText, 'text')):
         pal.setColor(role, QColor(t[key]))
     app.setPalette(pal)
-    app.setStyleSheet(QSS.substitute(t))
+    app.setStyleSheet(scaled_pt(QSS.substitute(t), _scale))
     return t

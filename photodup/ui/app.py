@@ -12,6 +12,7 @@ THEMES = (('system', 'Как в Windows', '◐'), ('light', 'Светлое', '�
 
 
 def _window_class():
+    from PySide6.QtCore import QByteArray
     from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
     from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QListWidget, QListWidgetItem, QMainWindow,
                                    QMenu, QStackedWidget, QToolButton, QVBoxLayout, QWidget)
@@ -22,7 +23,7 @@ def _window_class():
     from .pages_clean import FoldersPage, PlanPage
     from .pages_main import GroupsPage, ScanPage
     from .pages_tools import ImportPage, JournalPage, SettingsPage, SimilarPage
-    from .widgets import Context, TaskBar, ThumbLoader, ask, label
+    from .widgets import Context, TaskBar, ThumbLoader, ask, label, saved_layouts
 
     class MainWindow(QMainWindow):
         def __init__(self, db):
@@ -32,6 +33,7 @@ def _window_class():
             self.setMinimumSize(1040, 680)
             self.ctx = Context(db)
             self._applied_theme = self.ctx.cfg['theme']   # main() applied it before creating the window
+            self._applied_scale = self.ctx.cfg['font_scale']
             self.loader = ThumbLoader()
             self._close_when_idle = False
 
@@ -41,7 +43,8 @@ def _window_class():
             outer.setSpacing(0)
             side = QFrame()
             side.setObjectName('Sidebar')
-            side.setFixedWidth(208)
+            side.setFixedWidth(int(208 * max(1.0, theme.scale())))
+            self.side = side
             sl = QVBoxLayout(side)
             sl.setContentsMargins(0, 0, 0, 0)
             sl.setSpacing(0)
@@ -119,7 +122,9 @@ def _window_class():
 
         def _apply_theme(self, mode):
             self._applied_theme = mode
-            theme.apply(QApplication.instance(), mode)
+            self._applied_scale = self.ctx.cfg['font_scale']
+            theme.apply(QApplication.instance(), mode, self._applied_scale)
+            self.side.setFixedWidth(int(208 * max(1.0, theme.scale())))
             if self.help_dialog is not None:
                 self.help_dialog.set_theme(mode)
 
@@ -130,7 +135,8 @@ def _window_class():
             self.theme_btn.setToolTip(f'Оформление: {title.lower()}')
             if mode in self.theme_actions:
                 self.theme_actions[mode].setChecked(True)
-            if mode != getattr(self, '_applied_theme', mode):
+            if (mode != getattr(self, '_applied_theme', mode)
+                    or self.ctx.cfg['font_scale'] != getattr(self, '_applied_scale', self.ctx.cfg['font_scale'])):
                 self._apply_theme(mode)
 
         def _system_scheme_changed(self, *_):
@@ -175,7 +181,31 @@ def _window_class():
                 event.ignore()
                 return
             self.loader.new_generation()
+            self.save_layout()
             event.accept()
+
+        # --- window size, position and table layouts between runs ----------------------------
+
+        def restore_layout(self):
+            """Show the window as it was left: size, position, maximized. Returns False the first time."""
+            saved = self.ctx.cfg.get('ui', {}).get('geometry')
+            if not saved:
+                return False
+            ok = self.restoreGeometry(QByteArray.fromBase64(saved.encode('ascii')))
+            screen = self.screen().availableGeometry() if self.screen() else None
+            if screen is not None and not screen.intersects(self.frameGeometry()):
+                return False                     # the monitor it was on is gone
+            return ok
+
+        def save_layout(self):
+            ui = dict(self.ctx.cfg.get('ui') or {})
+            ui['geometry'] = bytes(self.saveGeometry().toBase64()).decode('ascii')
+            ui['columns'] = {**ui.get('columns', {}), **saved_layouts()}
+            ui.update(next(p for p in self.pages if p.key == 'groups').ui_state())
+            try:
+                self.ctx.save(ui=ui)
+            except Exception:
+                pass                             # never block closing over a layout
 
     return MainWindow
 
@@ -237,9 +267,10 @@ def main(argv=None):
     from .icon import app_icon
     app.setWindowIcon(app_icon())
     with dbmod.connect(DB_PATH) as con:
-        mode = settings.load(con)['theme']
-    theme.apply(app, mode)
+        cfg = settings.load(con)
+    theme.apply(app, cfg['theme'], cfg['font_scale'])
     window = _window_class()(DB_PATH)
+    window.restore_layout()                      # size, position and the maximized state of the last run
     window.show()
     return app.exec()
 
@@ -361,6 +392,35 @@ def _smoke_steps(app, errors):
         pump()
         if groups.model.rowCount() < 1:
             errors.append('no duplicate groups shown')
+        # sort order and type filter on the duplicates page
+        groups.kind.setCurrentIndex(groups.kind.findData('video'))
+        pump(50)
+        if groups.model.rowCount():
+            errors.append('type filter "Видео" still shows photo groups')
+        groups.kind.setCurrentIndex(0)
+        groups.order.setCurrentIndex(groups.order.findData('name'))
+        pump(50)
+        if groups.model.rowCount() < 1:
+            errors.append('sorting by name lost the groups')
+        groups.order.setCurrentIndex(0)
+        # card facts and Windows thumbnails
+        from ..imaging import preview, shell_thumbnail
+        img, facts = preview(str(root / 'Archive' / 'a.jpg'), (64, 64))
+        if img is None or facts.get('resolution') != (64, 48):
+            errors.append(f'photo preview or its facts are wrong: {facts}')
+        if sys.platform == 'win32':
+            try:
+                shot = shell_thumbnail(str(root / 'Archive' / 'a.jpg'), 64)
+                print('Windows thumbnail:', shot.size if shot is not None else 'none')
+            except Exception as e:
+                errors.append(f'Windows thumbnail: {e!r}')
+        # text size
+        window.ctx.save(font_scale=125)
+        pump(100)
+        if abs(theme.scale() - 1.25) > 0.01:
+            errors.append('text size setting was not applied')
+        window.ctx.save(font_scale=100)
+        pump(50)
         plan = window.nav('plan')
         plan.keep.set_folders([str(root / 'Archive')])
         plan.build()
@@ -401,6 +461,16 @@ def _smoke_steps(app, errors):
                     errors.append('folder removal touched the kept folder')
                 if (root / 'Backup').exists() and any((root / 'Backup').iterdir()):
                     errors.append(f'Backup not emptied: {[p.name for p in (root / "Backup").iterdir()]}')
+        # journal export and the remembered window layout
+        from .. import queries
+        with window.ctx.db_connect() as con:
+            exported = queries.export_journal_csv(con, str(Path(tmp) / 'journal.csv'))
+        if exported < 1:
+            errors.append('journal export wrote no rows')
+        window.save_layout()
+        ui = window.ctx.cfg.get('ui', {})
+        if not ui.get('geometry') or not ui.get('columns') or not ui.get('groups_split'):
+            errors.append(f'window layout not saved: {sorted(ui)}')
         # themed message dialog: build and close without waiting for a click
         from .widgets import MessageDialog
         for kind, yes in (('info', None), ('question', 'Продолжить'), ('warn', 'Убрать')):
