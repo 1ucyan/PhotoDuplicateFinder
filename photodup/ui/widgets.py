@@ -660,6 +660,69 @@ def setup_columns(view, ctx, key, left=(), widths=None):
     return header
 
 
+def install_path_menu(view, paths_of):
+    """Right-click menu for a table or tree that lists files or folders, like «Ошибки и пропуски».
+
+    paths_of(index) -> [(column, title, path), ...] for the row of a model index. The clicked
+    column's path comes first in the menu; other path columns get their own «Копировать путь: …».
+    Ctrl+C copies the selected rows.
+    """
+    from PySide6.QtGui import QKeySequence, QShortcut
+
+    def row_text(index):
+        model, parent = index.model(), index.parent()
+        return '\t'.join(str(model.index(index.row(), c, parent).data() or '') for c in range(model.columnCount(parent)))
+
+    def selected_rows():
+        rows = view.selectionModel().selectedRows()
+        return sorted(rows, key=lambda ix: (ix.parent().row(), ix.row())) or []
+
+    def copy_rows():
+        rows = selected_rows()
+        if rows:
+            copy_text('\n'.join(row_text(ix) for ix in rows))
+
+    def show(pos):
+        index = view.indexAt(pos)
+        if not index.isValid():
+            return
+        entries = [e for e in paths_of(index) if e[2]]
+        if not entries:
+            return
+        entries.sort(key=lambda e: e[0] != index.column())
+        column, title, path = entries[0]
+        exists = os.path.lexists(path)
+        menu = QMenu(view)
+
+        def act(text, slot, enabled=True):
+            a = QAction(text, menu)
+            a.triggered.connect(slot)
+            a.setEnabled(enabled)
+            menu.addAction(a)
+        act('Показать в папке', lambda: reveal(path), exists)
+        act('Открыть', lambda: open_file(path), exists and os.path.isfile(path))
+        if not exists:
+            act('Файла или папки больше нет на этом месте', lambda: None, False)
+        menu.addSeparator()
+        act('Копировать путь', lambda: copy_text(path))
+        for _, other_title, other in entries[1:]:
+            act(f'Копировать путь: {other_title}', lambda checked=False, p=other: copy_text(p))
+        for _, other_title, other in entries[1:]:
+            if os.path.lexists(other):
+                act(f'Показать в папке: {other_title}', lambda checked=False, p=other: reveal(p))
+        menu.addSeparator()
+        rows = selected_rows()
+        act('Копировать строку' if len(rows) <= 1 else f'Копировать выделенные строки ({len(rows)})',
+            copy_rows if len(rows) > 1 else (lambda: copy_text(row_text(index))))
+        menu.exec(view.viewport().mapToGlobal(pos))
+
+    view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+    view.customContextMenuRequested.connect(show)
+    shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Copy), view)
+    shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+    shortcut.activated.connect(copy_rows)
+
+
 def saved_layouts():
     """{key: base64 header state} of every table set up with setup_columns."""
     out = {}

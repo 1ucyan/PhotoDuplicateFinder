@@ -12,7 +12,8 @@ from ..folders import folder_overlaps, folder_removal, remove_empty_folders
 from ..plan import CRITERIA, Rules, build_plan, plan_items
 from . import theme
 from .pages_main import Page, action_combo, result_text
-from .widgets import ColumnBar, FolderList, setup_columns, button, confirm_removal, count, error, hrow, human, info, label, panel, reveal
+from .widgets import (ColumnBar, FolderList, button, confirm_removal, count, error, hrow, human, info,
+                      install_path_menu, label, panel, reveal, setup_columns)
 
 SHOW_GROUPS = 1500
 
@@ -71,6 +72,8 @@ class PlanPage(Page):
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(['Файл', 'Папка', 'Размер'])
         setup_columns(self.tree, ctx, 'plan', left=(0, 1), widths={2: 100})
+        install_path_menu(self.tree, lambda ix: [(0, 'Файл', self.tree.itemFromIndex(ix).toolTip(0)),
+                                                 (1, 'Папка', self.tree.itemFromIndex(ix).text(1))])
         self.tree.setUniformRowHeights(True)
         self.tree.itemDoubleClicked.connect(lambda item, col: item.toolTip(0) and reveal(item.toolTip(0)))
         rl.addWidget(self.tree, 1)
@@ -207,6 +210,8 @@ class FoldersPage(Page):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         setup_columns(self.table, ctx, 'folders', left=(0, 1), widths={2: 100, 3: 100, 4: 100})
+        install_path_menu(self.table, lambda ix: [(0, 'Папка', self.rows[ix.row()].folder),
+                                                  (1, 'Её копии', self.rows[ix.row()].other)])
         self.table.itemSelectionChanged.connect(self._selection)
         self.table.itemDoubleClicked.connect(
             lambda item: reveal(self.rows[item.row()].other if item.column() == 1 else self.rows[item.row()].folder))

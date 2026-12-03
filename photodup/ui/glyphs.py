@@ -33,11 +33,20 @@ def arc_points(cx, cy, r, a0, a1, steps=32):
              cy + r * math.sin(math.radians(a0 + (a1 - a0) * i / steps))) for i in range(steps + 1)]
 
 
-def qicon(name, color, size=18):
-    """QIcon of glyph `name` in `color`, crisp at 1x and 2x screen scale."""
-    from PySide6.QtCore import QPointF, QRectF, Qt
-    from PySide6.QtGui import QBrush, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+def qicon(name, color, size=18, hover=None):
+    """QIcon of glyph `name` in `color` (and `hover` colour under the mouse), crisp at 1x and 2x."""
+    from PySide6.QtGui import QIcon
     icon = QIcon()
+    for mode, c in ((QIcon.Mode.Normal, color), (QIcon.Mode.Active, hover or color)):
+        for pix in _pixmaps(name, c, size):
+            icon.addPixmap(pix, mode)
+    return icon
+
+
+def _pixmaps(name, color, size):
+    from PySide6.QtCore import QPointF, QRectF, Qt
+    from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+    out = []
     for ratio in (1, 2):
         px = size * ratio
         pix = QPixmap(px, px)
@@ -78,5 +87,5 @@ def qicon(name, color, size=18):
                     p.drawPolygon(QPolygonF([pt(x, y) for x, y in arc_points(cx, cy, r, -90, 90)]))
         p.end()
         pix.setDevicePixelRatio(ratio)
-        icon.addPixmap(pix)
-    return icon
+        out.append(pix)
+    return out

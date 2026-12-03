@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QLineEdi
 from .. import actions, queries
 from ..scan import scan
 from .widgets import (FolderList, LightTable, PhotoCard, button, confirm_removal, copy_text, count, date_of,
-                      error, hrow, human, info, label, open_file, panel, reveal, setup_columns)
+                      error, hrow, human, info, install_path_menu, label, open_file, panel, reveal, setup_columns)
 
 ACTION_ITEMS = list(actions.ACTIONS.items())
 
@@ -401,11 +401,13 @@ class GroupsPage(Page):
         self.table = QTableView()
         self.table.setModel(self.model)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)   # Ctrl / Shift
         self.table.verticalHeader().hide()
         self.table.setShowGrid(False)
         setup_columns(self.table, ctx, 'groups', left=(2,), widths={0: 70, 1: 90})
+        install_path_menu(self.table, lambda ix: [(2, 'Оставляемый файл', self.model.rows[ix.row()]['reference'])])
         self.table.selectionModel().currentRowChanged.connect(lambda cur, prev: self.show_group())
+        self.table.selectionModel().selectionChanged.connect(lambda *_: self._update_buttons())
         ll.addWidget(self.table, 1)
         split.addWidget(left)
 
@@ -468,6 +470,40 @@ class GroupsPage(Page):
             self.group_meta.setText('')
             self._update_buttons()
 
+    def remove_groups(self, groups):
+        """«Убрать все копии» for several groups selected on the left: every file except the kept one."""
+        if not self.can_delete or self.ctx.busy:
+            return
+        items = []
+        with self.ctx.db_connect() as con:
+            for g in groups:
+                members = [m for m in queries.members(con, g['id']) if m['status'] == 'duplicate']
+                keeper = next((m for m in members if m['is_reference']), None)
+                copies = [m['id'] for m in members if keeper is not None and m['id'] != keeper['id']]
+                if keeper is not None and copies:
+                    items.append((g['id'], keeper['id'], copies))
+        if not items:
+            return
+        action = self.action.currentData()
+        files = sum(len(t) for _, _, t in items)
+        size = sum(g['size'] * (g['copies'] - 1) for g in groups)
+        if not confirm_removal(self.ctx, self, 'Подтвердите',
+                               f"{actions.ACTIONS[action]}: {count(files, 'копия', 'копии', 'копий')} "
+                               f"в {count(len(items), 'группе', 'группах', 'группах')}, {human(size)}.\n\n"
+                               'В каждой группе останется файл в зелёной рамке. Перед операцией каждая копия '
+                               'будет заново сверена с оставляемым файлом.', actions.ACTIONS[action]):
+            return
+        ctx, sid, cfg = self.ctx, self.ctx.sid, self.ctx.cfg
+
+        def job(cancel, progress):
+            return actions.apply_plan(ctx.db, sid, items, action=action, quarantine_dir=cfg['quarantine_dir'],
+                                      companions=cfg['companions'], cancel=cancel, progress=progress)
+
+        def done(r):
+            ctx.data_changed.emit()
+            info(self, 'Готово', result_text(r, action))
+        ctx.run('Обработка копий', job, done, lambda e: (ctx.data_changed.emit(), e and error(self, str(e))))
+
     def ui_state(self):
         """What GroupsPage remembers between runs (saved by the main window on exit)."""
         return {'groups_split': bytes(self.split.saveState().toBase64()).decode('ascii'),
@@ -496,13 +532,25 @@ class GroupsPage(Page):
         self.group_meta.setText(f"BLAKE3 {r['blake3'][:16]}…  Совпадение подтверждено побайтово.")
         self._update_buttons()
 
+    def _selected_groups(self):
+        return [self.model.rows[i] for i in sorted({ix.row() for ix in self.table.selectionModel().selectedRows()})
+                if i < len(self.model.rows)]
+
     def _update_buttons(self):
         marked = [c for c in self.cards if c.role == 'remove']
         copies = [c for c in self.cards if c.role != 'keep']
+        groups = self._selected_groups()
         ok = self.can_delete and not self.ctx.busy
-        self.remove_marked.setEnabled(ok and bool(marked))
-        self.remove_all.setEnabled(ok and bool(copies))
-        self.marked_label.setText(f'Отмечено: {len(marked)}' if marked else '')
+        self.remove_marked.setEnabled(ok and bool(marked) and len(groups) <= 1)
+        if len(groups) > 1:
+            self.remove_all.setText(f"Убрать все копии в {count(len(groups), 'группе', 'группах', 'группах')}")
+            self.remove_all.setEnabled(ok)
+            self.marked_label.setText(f"Выбрано групп: {len(groups)}, лишнее: "
+                                      f"{human(sum(g['size'] * (g['copies'] - 1) for g in groups))}")
+        else:
+            self.remove_all.setText('Убрать все копии')
+            self.remove_all.setEnabled(ok and bool(copies))
+            self.marked_label.setText(f'Отмечено: {len(marked)}' if marked else '')
 
     def busy_changed(self, busy):
         self._update_buttons()
@@ -517,6 +565,8 @@ class GroupsPage(Page):
         self.show_group()
 
     def remove(self, all_copies):
+        if all_copies and len(self._selected_groups()) > 1:
+            return self.remove_groups(self._selected_groups())
         if not self.cards or not self.can_delete or self.ctx.busy:
             return
         keeper = next((c for c in self.cards if c.role == 'keep'), None)

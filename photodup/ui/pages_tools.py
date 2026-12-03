@@ -15,7 +15,7 @@ from ..similar import find_similar
 from .pages_main import Page, action_combo, result_text
 from .theme import FONT_SCALES
 from .widgets import (FolderList, LightTable, PathPicker, PhotoCard, ask, button, confirm_removal, count, date_of,
-                      error, hrow, human, info, label, panel, reveal, setup_columns)
+                      error, hrow, human, info, install_path_menu, label, panel, reveal, setup_columns)
 
 
 def _table(ctx, key, headers, left=(), widths=None):
@@ -27,6 +27,11 @@ def _table(ctx, key, headers, left=(), widths=None):
     t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
     setup_columns(t, ctx, key, left=left, widths=widths)
     return t
+
+
+def _cell(table, row, column):
+    item = table.item(row, column)
+    return item.text() if item else ''
 
 
 def _fill(table, rows):
@@ -94,7 +99,9 @@ class SimilarPage(Page):
             return
         self.ctx.save(similar_threshold=self.slider.value())
         sid, db, threshold = self.ctx.sid, self.ctx.db, self.slider.value()
-        self.ctx.run('Ищу похожие снимки', lambda c, p: find_similar(db, sid, threshold=threshold, cancel=c, progress=p),
+        threads = self.ctx.cfg['threads']          # «Одновременное чтение файлов», as for the search
+        self.ctx.run('Ищу похожие снимки', lambda c, p: find_similar(db, sid, threshold=threshold, cancel=c, progress=p,
+                                                                  threads=threads),
                      self.show_clusters)
 
     def show_clusters(self, clusters):
@@ -201,6 +208,7 @@ class ImportPage(Page):
         self.summary = label('', 'Lead', wrap=True)
         self.root.addWidget(self.summary)
         self.table = _table(ctx, 'import', ['Нет в архиве', 'Размер', 'Изменён'], left=(0,), widths={1: 100, 2: 150})
+        install_path_menu(self.table, lambda ix: [(0, 'Файл', _cell(self.table, ix.row(), 0))])
         self.root.addWidget(self.table, 1)
         self.dest = PathPicker('Куда скопировать', 'Папка в архиве для новых снимков')
         self.layout_box = QComboBox()
@@ -280,6 +288,9 @@ class JournalPage(Page):
         self.root.addWidget(hrow(self.quarantine_btn, self.export_btn, None, self.undo_btn))
         self.entries = _table(ctx, 'entries', ['Статус', 'Файл', 'Куда', 'Оставлен', 'Сообщение'], left=(1, 2, 3),
                               widths={0: 130, 4: 260})
+        install_path_menu(self.entries, lambda ix: [(1, 'Файл', _cell(self.entries, ix.row(), 1)),
+                                                    (2, 'Куда', _cell(self.entries, ix.row(), 2)),
+                                                    (3, 'Оставлен', _cell(self.entries, ix.row(), 3))])
         self.root.addWidget(self.entries, 1)
         self.busy_widgets += [self.undo_btn]
         self.rows = []

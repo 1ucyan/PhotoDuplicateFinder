@@ -157,7 +157,7 @@ def cmd_similar(args, db):
         sid = _latest(con, args)
     p = Progress(args.quiet)
     clusters = find_similar(db, sid, threshold=args.threshold if args.threshold is not None else cfg['similar_threshold'],
-                            progress=p)
+                            progress=p, threads=cfg['threads'])
     p.done()
     for c in clusters[:args.show]:
         print(c.title)

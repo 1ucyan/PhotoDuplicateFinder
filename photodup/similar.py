@@ -83,10 +83,18 @@ def cluster_hashes(items, threshold):
     return [c for c in clusters if len(c) > 1]
 
 
-def find_similar(db, sid, *, threshold=6, cancel=None, progress=_noop, threads=None):
+def find_similar(db, sid, *, threshold=6, cancel=None, progress=_noop, threads=0):
+    """threads: files read at once, the same setting as for the duplicate search.
+
+    0 picks it the same way as the search does: 1 when a scanned folder is on a hard disk
+    (parallel reads make it seek), 4 when every folder is on an SSD.
+    """
     stop = make_stop(cancel)
-    threads = threads or min(4, os.cpu_count() or 1)
     with connect(db) as con:
+        if not threads:
+            from .fsutil import auto_threads
+            from .queries import scan_roots
+            threads = auto_threads([r for r in scan_roots(con, sid) if os.path.isdir(r)])
         files = _candidates(con, sid)
         cached = {r['path']: r for r in con.execute('SELECT * FROM image_cache')}
         todo, ready = [], []

@@ -8,17 +8,17 @@ DATA_DIR = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'PhotoDuplic
 DB_PATH = DATA_DIR / 'results.sqlite3'
 
 
-THEMES = (('system', 'Как в Windows', '◐'), ('light', 'Светлое', '☀'), ('dark', 'Тёмное', '☾'))
+THEMES = (('system', 'Как в Windows'), ('light', 'Светлое'), ('dark', 'Тёмное'))   # glyph names match
 
 
 def _window_class():
-    from PySide6.QtCore import QByteArray
+    from PySide6.QtCore import QByteArray, QSize
     from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
     from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QListWidget, QListWidgetItem, QMainWindow,
                                    QMenu, QStackedWidget, QToolButton, QVBoxLayout, QWidget)
 
     from .. import __version__
-    from . import theme
+    from . import glyphs, theme
     from .help import HelpDialog
     from .pages_clean import FoldersPage, PlanPage
     from .pages_main import GroupsPage, ScanPage
@@ -93,11 +93,12 @@ def _window_class():
             row.addWidget(label(f'Версия {__version__}', 'Version'), 1)
             self.theme_btn = QToolButton()
             self.theme_btn.setObjectName('Corner')
+            self.theme_btn.setAutoRaise(True)        # lets the icon switch to its hover colour
             self.theme_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
             menu = QMenu(self.theme_btn)
             group = QActionGroup(menu)
             self.theme_actions = {}
-            for key, title, _ in THEMES:
+            for key, title in THEMES:
                 act = QAction(title, menu)
                 act.setCheckable(True)
                 act.triggered.connect(lambda _checked=False, k=key: self.set_theme(k))
@@ -108,7 +109,7 @@ def _window_class():
             row.addWidget(self.theme_btn)
             self.help_btn = QToolButton()
             self.help_btn.setObjectName('Corner')
-            self.help_btn.setText('?')
+            self.help_btn.setAutoRaise(True)
             self.help_btn.setToolTip('Справка (F1)')
             self.help_btn.clicked.connect(self.show_help)
             row.addWidget(self.help_btn)
@@ -122,6 +123,7 @@ def _window_class():
 
         def _apply_theme(self, mode):
             self._applied_theme = mode
+            # (corner icons are recoloured by _sync_theme / _system_scheme_changed)
             self._applied_scale = self.ctx.cfg['font_scale']
             theme.apply(QApplication.instance(), mode, self._applied_scale)
             self.side.setFixedWidth(int(208 * max(1.0, theme.scale())))
@@ -130,14 +132,25 @@ def _window_class():
 
         def _sync_theme(self):
             mode = self.ctx.cfg['theme']
-            title, mark = next(((t, m) for k, t, m in THEMES if k == mode), (THEMES[0][1], THEMES[0][2]))
-            self.theme_btn.setText(mark)
+            title = dict(THEMES).get(mode, THEMES[0][1])
             self.theme_btn.setToolTip(f'Оформление: {title.lower()}')
             if mode in self.theme_actions:
                 self.theme_actions[mode].setChecked(True)
             if (mode != getattr(self, '_applied_theme', mode)
                     or self.ctx.cfg['font_scale'] != getattr(self, '_applied_scale', self.ctx.cfg['font_scale'])):
                 self._apply_theme(mode)
+            self._corner_icons()
+
+        def _corner_icons(self):
+            """Line icons in the theme's colours: muted, darker under the mouse."""
+            t = theme.tokens(self._applied_theme)
+            size = round(18 * theme.scale())
+            mode = self.ctx.cfg['theme'] if self.ctx.cfg['theme'] in dict(THEMES) else 'system'
+            for btn, name in ((self.theme_btn, mode), (self.help_btn, 'help')):
+                btn.setIcon(glyphs.qicon(name, t['muted'], size, hover=t['text']))
+                btn.setIconSize(QSize(size, size))
+            for key, act in self.theme_actions.items():
+                act.setIcon(glyphs.qicon(key, t['text'], 16))
 
         def _system_scheme_changed(self, *_):
             # Windows switched light/dark. Applying 'system' again re-reads it; the guard stops the
@@ -146,6 +159,7 @@ def _window_class():
                 self._in_scheme_change = True
                 try:
                     self._apply_theme('system')
+                    self._corner_icons()
                 finally:
                     self._in_scheme_change = False
 
@@ -405,6 +419,16 @@ def _smoke_steps(app, errors):
         if groups.model.rowCount() < 1:
             errors.append('sorting by name lost the groups')
         groups.order.setCurrentIndex(0)
+        # several groups selected on the left: «Убрать все копии» names how many
+        groups.table.selectAll()
+        pump(50)
+        if groups.model.rowCount() > 1 and 'группах' not in groups.remove_all.text():
+            errors.append(f'multi-group selection not reflected: {groups.remove_all.text()!r}')
+        groups.table.clearSelection()
+        groups.table.selectRow(0)
+        # corner icons are drawn
+        if window.theme_btn.icon().isNull() or window.help_btn.icon().isNull():
+            errors.append('corner icons are empty')
         # card facts and Windows thumbnails
         from ..imaging import preview, shell_thumbnail
         img, facts = preview(str(root / 'Archive' / 'a.jpg'), (64, 64))
