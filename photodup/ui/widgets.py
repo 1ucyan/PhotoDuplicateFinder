@@ -7,12 +7,12 @@ import traceback
 from collections import OrderedDict
 from datetime import datetime
 
-from PySide6.QtCore import (QByteArray, QEvent, QObject, QPoint, QRunnable, QSize, Qt, QThreadPool, QTimer,
-                            Signal)
-from PySide6.QtGui import QAction, QFontMetrics, QImage, QPixmap
+from PySide6.QtCore import (QByteArray, QEvent, QItemSelection, QItemSelectionModel, QObject, QPoint, QPointF,
+                            QRect, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal)
+from PySide6.QtGui import QAction, QColor, QFontMetrics, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
                                QLabel, QListWidget, QMenu, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-                               QStyledItemDelegate, QVBoxLayout, QWidget)
+                               QStyle, QStyledItemDelegate, QStyleOptionViewItem, QVBoxLayout, QWidget)
 
 from .. import db as dbmod, settings
 from ..fsutil import Cancelled
@@ -43,6 +43,14 @@ def count(n, one, few, many):
 
 def date_of(ns):
     return datetime.fromtimestamp(ns / 1e9).strftime('%d.%m.%Y %H:%M') if ns else ''
+
+
+def clip_length(seconds):
+    """Length of a video as players show it: '0:07', '12:34', '1:02:03'."""
+    seconds = max(0, int(round(seconds)))
+    h, rest = divmod(seconds, 3600)
+    m, s = divmod(rest, 60)
+    return f'{h}:{m:02d}:{s:02d}' if h else f'{m}:{s:02d}'
 
 
 def reveal(path):
@@ -101,6 +109,31 @@ def hrow(*widgets, spacing=8, stretch_at=None):
         else:
             lay.addWidget(x, 1 if i == stretch_at else 0)
     return w
+
+
+class _SameWidth(QObject):
+    def __init__(self, widgets):
+        super().__init__(widgets[0])
+        self.widgets = widgets
+        for w in widgets:
+            w.installEventFilter(self)
+        self.fit()
+
+    def fit(self):
+        width = max(w.sizeHint().width() for w in self.widgets)
+        for w in self.widgets:
+            if w.minimumWidth() != width or w.maximumWidth() != width:
+                w.setFixedWidth(width)
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            QTimer.singleShot(0, self.fit)          # after the new text size or theme is in place
+        return False
+
+
+def same_width(*widgets):
+    """Give a row of buttons and lists one width, that of the widest; kept when the text size changes."""
+    return _SameWidth(list(widgets))
 
 
 def set_role(widget, role):
@@ -506,17 +539,41 @@ class PhotoCard(QFrame):
         if path != self.path or size != self.THUMB:
             return
         try:
-            if self.show_facts and facts:
-                self.facts.setText(facts_text(facts))
+            text = facts_text(facts) if self.show_facts and facts else ''
+            if text:
+                self.facts.setText(text)
                 self.facts.setVisible(True)
+            length = (facts or {}).get('duration')
             if img.isNull():
-                self.image.setText('Нет миниатюры')
+                self.image.setText('Нет миниатюры' + (f'\nВидео, {clip_length(length)}' if length else ''))
                 return
             pix = QPixmap.fromImage(img).scaled(self.image.size(), Qt.AspectRatioMode.KeepAspectRatio,
                                                 Qt.TransformationMode.SmoothTransformation)
+            if length:
+                pix = self._with_length(pix, clip_length(length))
             self.image.setPixmap(pix)
         except RuntimeError:
             pass  # the card was deleted while the thumbnail was decoding
+
+    def _with_length(self, pix, text):
+        """The video's length in the lower right corner of its thumbnail, as video players show it."""
+        out = QPixmap(pix)
+        p = QPainter(out)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        font = self.font()
+        font.setPointSizeF(font.pointSizeF() * 0.85)
+        font.setBold(True)
+        p.setFont(font)
+        fm = QFontMetrics(font)
+        w, h = fm.horizontalAdvance(text) + 10, fm.height() + 2
+        box = QRectF(out.width() - w - 6, out.height() - h - 6, w, h)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 170))
+        p.drawRoundedRect(box, 4, 4)
+        p.setPen(QColor('#FFFFFF'))
+        p.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
+        p.end()
+        return out
 
     def set_role(self, role):
         self.role = role
@@ -570,7 +627,9 @@ class LightTable(QFrame):
         self.scroll.setWidget(self.host)
         outer.addWidget(self.scroll)
         self.empty = label(empty_text, 'Hint', wrap=True)
-        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # The hint spans the whole width of the section, its lines justified edge to edge.
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignJustify | Qt.AlignmentFlag.AlignTop)
+        self.empty.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.cards = []
         self._columns = 0
         self.set_cards([])
@@ -583,7 +642,11 @@ class LightTable(QFrame):
         self.cards = list(cards)
         self._columns = 0
         if not self.cards:
+            # Without AlignLeft the grid fills the width, and the hint with it.
+            self.grid.setAlignment(Qt.AlignmentFlag.AlignTop)
             self.grid.addWidget(self.empty, 0, 0)
+        else:
+            self.grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self._reflow()
 
     def _reflow(self):
@@ -846,6 +909,170 @@ def install_path_menu(view, paths_of):
     shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Copy), view)
     shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
     shortcut.activated.connect(copy_rows)
+
+
+SORT_ARROWS = {False: ' ↑', True: ' ↓'}
+
+
+def _header(view):
+    return view.horizontalHeader() if hasattr(view, 'horizontalHeader') else view.header()
+
+
+def sort_rows(rows, key, descending=False):
+    """rows ordered by key(row); text ignores case. Empty values (None, '') stay at the end either way."""
+    def value(row):
+        v = key(row)
+        return v.casefold() if isinstance(v, str) else v
+    present, empty = [], []
+    for r in rows:
+        (empty if key(r) in (None, '') else present).append(r)
+    return sorted(present, key=value, reverse=descending) + empty
+
+
+class HeaderSort(QObject):
+    """Click a column title to sort the table by that column, click it again to reverse the order.
+
+    The arrow after the title shows the order: ↑ ascending (А→Я, small first), ↓ descending. The
+    page orders its own list (on_sort(column, descending) refills the table), so row i of the table
+    is always item i of the page's list; sort() orders a list the same way when the page refills it.
+    columns: the columns that can be sorted (all by default).
+    """
+
+    def __init__(self, view, on_sort, columns=None, column=None, descending=False):
+        super().__init__(view)
+        self.view, self.on_sort = view, on_sort
+        self.columns = None if columns is None else frozenset(columns)
+        self.column, self.descending = column, descending
+        header = _header(view)
+        header.setSectionsClickable(True)
+        header.setSortIndicatorShown(False)          # the arrow is in the title: visible in every theme
+        header.sectionClicked.connect(self._clicked)
+        self.titles()
+
+    def _clicked(self, column):
+        if self.columns is not None and column not in self.columns:
+            return
+        self.descending = not self.descending if column == self.column else False
+        self.column = column
+        self.titles()
+        self.on_sort(column, self.descending)
+
+    def set(self, column, descending=False):
+        """Show an order chosen elsewhere (None: no arrow); the table is not refilled."""
+        self.column, self.descending = column, descending
+        self.titles()
+
+    def titles(self):
+        """Put the arrow after the sorted column's title (call again after the titles are replaced)."""
+        model = self.view.model()
+        for c in range(model.columnCount()):
+            text = str(model.headerData(c, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole) or '')
+            base = text[:-2] if text[-2:] in SORT_ARROWS.values() else text
+            want = base + (SORT_ARROWS[self.descending] if c == self.column else '')
+            if want != text:
+                model.setHeaderData(c, Qt.Orientation.Horizontal, want, Qt.ItemDataRole.DisplayRole)
+        header = _header(self.view)
+        if self.column is not None and 0 <= self.column < header.count():
+            need = header.sectionSizeHint(self.column)      # a narrow column («Копий») widens for its arrow
+            if header.sectionSize(self.column) < need:
+                header.resizeSection(self.column, need)
+
+    def sort(self, rows, keys):
+        """rows in the current order; keys: {column: function(row) -> value}. Unsorted: as they are."""
+        if self.column is None or self.column not in keys:
+            return list(rows)
+        return sort_rows(rows, keys[self.column], self.descending)
+
+
+def selected_rows(view):
+    return sorted({ix.row() for ix in view.selectionModel().selectedRows()})
+
+
+def select_rows(view, rows):
+    """Select whole rows of a table (after it was refilled in another order)."""
+    model, sel = view.model(), QItemSelection()
+    last = model.columnCount() - 1
+    for r in rows:
+        sel.select(model.index(r, 0), model.index(r, last))
+    view.selectionModel().select(sel, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+
+
+class CheckListDelegate(QStyledItemDelegate):
+    """Rows of a list with check boxes that the program draws itself.
+
+    With the application's style sheet, Windows drew the check boxes of list rows invisibly, in the
+    light and in the dark theme. Here the box is painted in the theme's colours: an accent square
+    with a tick when checked, an outlined square when not. A click on the box (or Space) toggles it.
+    """
+    PAD = 8
+
+    def _box(self, rect):
+        from .theme import scale
+        size = round(16 * max(1.0, scale()))
+        return QRect(rect.left() + self.PAD, rect.top() + (rect.height() - size) // 2, size, size)
+
+    @staticmethod
+    def _checked(index):
+        state = index.data(Qt.ItemDataRole.CheckStateRole)
+        return getattr(state, 'value', state) == Qt.CheckState.Checked.value
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text = opt.text
+        opt.text = ''
+        opt.features &= ~QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+        widget = opt.widget
+        style = widget.style() if widget else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)   # background, selection
+        pal = QApplication.palette()
+        box = QRectF(self._box(opt.rect)).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self._checked(index):
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(pal.color(pal.ColorRole.Highlight))
+            painter.drawRoundedRect(box, 3.5, 3.5)
+            k = box.width() / 16
+            pen = QPen(pal.color(pal.ColorRole.HighlightedText), 2 * k, Qt.PenStyle.SolidLine,
+                       Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            x, y = box.left(), box.top()
+            painter.drawPolyline([QPointF(x + 4 * k, y + 8.3 * k), QPointF(x + 6.8 * k, y + 11 * k),
+                                  QPointF(x + 12 * k, y + 5.2 * k)])
+        else:
+            painter.setPen(QPen(pal.color(pal.ColorRole.PlaceholderText), 1.2))
+            painter.setBrush(pal.color(pal.ColorRole.Base))
+            painter.drawRoundedRect(box, 3.5, 3.5)
+        right = int(box.right()) + self.PAD
+        area = QRect(right, opt.rect.top(), opt.rect.right() - right - 4, opt.rect.height())
+        painter.setFont(opt.font)
+        painter.setPen(pal.color(pal.ColorRole.Text))
+        painter.drawText(area, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                         opt.fontMetrics.elidedText(text, Qt.TextElideMode.ElideRight, area.width()))
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        hint = super().sizeHint(option, index)
+        box = self._box(QRect(0, 0, 100, 100)).width()
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or '')
+        width = self.PAD + box + self.PAD + option.fontMetrics.horizontalAdvance(text) + 12
+        return QSize(width, max(hint.height(), box + 10))
+
+    def editorEvent(self, event, model, option, index):
+        if not index.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+            return False
+        kind = event.type()
+        if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick):
+            if event.button() != Qt.MouseButton.LeftButton or \
+                    not self._box(option.rect).adjusted(-4, -4, 4, 4).contains(event.position().toPoint()):
+                return False
+            if kind != QEvent.Type.MouseButtonRelease:
+                return True                         # a press on the box neither selects nor starts a drag
+        elif not (kind == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Select)):
+            return False
+        state = Qt.CheckState.Unchecked if self._checked(index) else Qt.CheckState.Checked
+        return model.setData(index, state.value, Qt.ItemDataRole.CheckStateRole)
 
 
 def saved_layouts():

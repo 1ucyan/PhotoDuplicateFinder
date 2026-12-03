@@ -156,6 +156,20 @@ class ActionTests(Base):
         self.assertEqual(u['restored'], 1)
         self.assertEqual(self.copy.read_bytes(), b'photo')
 
+    def test_remove_the_kept_file(self):
+        # «Убрать оставляемый»: the copy becomes the kept file and the former one goes, in one step
+        sid = self.scan()
+        gid, rows = self.first_group(sid)
+        keeper = next(r for r in rows if r['path'] == str(self.keep))
+        heir = next(r for r in rows if r['path'] == str(self.copy))
+        actions.set_reference(self.db, sid, gid, keeper['id'])
+        r = actions.apply_plan(self.db, sid, [(gid, heir['id'], [keeper['id']])], action='quarantine',
+                               quarantine_dir=str(self.qdir))
+        self.assertEqual((r['moved'], r['failed'], r['skipped_groups']), (1, 0, 0))
+        self.assertFalse(self.keep.exists())
+        self.assertEqual(self.copy.read_bytes(), b'photo')
+        self.assertEqual(self.summary(sid)['groups'], 0)
+
     def test_hardlink_and_undo(self):
         try:
             os.link(self.keep, self.base / 'probe')
@@ -703,6 +717,11 @@ class PreviewAndViewTests(Base):
             self.assertEqual(names(), ['aa.dng', 'zz.jpg'])          # more waste first
             self.assertEqual(names(order='copies'), ['zz.jpg', 'aa.dng'])
             self.assertEqual(names(order='name'), ['aa.dng', 'zz.jpg'])
+            # a click on a column title reverses the natural direction
+            self.assertEqual(names(descending=False), ['zz.jpg', 'aa.dng'])         # less waste first
+            self.assertEqual(names(order='copies', descending=False), ['aa.dng', 'zz.jpg'])
+            self.assertEqual(names(order='name', descending=True), ['zz.jpg', 'aa.dng'])
+            self.assertEqual(queries.GROUP_ORDERS['waste'], '(COUNT(*)-1)*g.size DESC, g.id')
             self.assertEqual(names(kind='raw'), ['aa.dng'])
             self.assertEqual(names(kind='photo'), ['zz.jpg'])
             self.assertEqual(names(kind='video'), [])
@@ -761,11 +780,12 @@ def box(kind, payload):
     return struct.pack('>I', len(payload) + 8) + kind + payload
 
 
-def mp4(seconds_since_1904=None, apple=None):
+def mp4(seconds_since_1904=None, apple=None, timescale=0, duration=0):
     """Tiny MP4: ftyp, mdat, then moov with mvhd and optionally Apple's creationdate key."""
     children = b''
     if seconds_since_1904 is not None:
-        children += box(b'mvhd', b'\x00\x00\x00\x00' + struct.pack('>II', seconds_since_1904, 0) + b'\x00' * 88)
+        children += box(b'mvhd', b'\x00\x00\x00\x00' + struct.pack('>IIII', seconds_since_1904, 0, timescale, duration)
+                        + b'\x00' * 80)
     if apple:
         key = b'com.apple.quicktime.creationdate'
         keys = box(b'keys', b'\x00' * 4 + struct.pack('>I', 1) + struct.pack('>I', len(key) + 8) + b'mdta' + key)
@@ -804,6 +824,28 @@ class DateSourceTests(unittest.TestCase):
             p.write_bytes(mp4(0))
             self.assertIsNone(dates.video_taken(str(p)))
             self.assertEqual(dates.shooting_date(str(p), use_names=False), None)
+
+    def test_video_duration(self):
+        from photodup import dates, imaging
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t) / 'v.mov'
+            p.write_bytes(mp4(3_000_000_000, timescale=600, duration=600 * 75 + 300))
+            self.assertEqual(dates.video_duration(str(p)), 75.5)
+            img, facts = imaging.preview(str(p), (40, 40))
+            self.assertEqual(facts.get('duration'), 75.5)            # drawn on the thumbnail
+            p.write_bytes(mp4(3_000_000_000))                         # no time scale: length unknown
+            self.assertIsNone(dates.video_duration(str(p)))
+            mvhd = box(b'mvhd', b'\x01\x00\x00\x00' + struct.pack('>QQIQ', 1, 2, 1000, 3_725_000) + b'\x00' * 80)
+            p.write_bytes(box(b'ftyp', b'qt  \x00\x00\x00\x00') + box(b'moov', mvhd))
+            self.assertEqual(dates.video_duration(str(p)), 3725.0)   # version 1 header, 1:02:05
+            p.write_bytes(b'not a video')
+            self.assertIsNone(dates.video_duration(str(p)))
+
+    def test_row_state(self):
+        from photodup.dates import row_state
+        self.assertEqual(row_state(None, 5, 5), 'nodate')
+        self.assertEqual(row_state(10 ** 10, None, 10 ** 10 + 10 ** 9), 'same')   # within 2 s
+        self.assertEqual(row_state(10 ** 10, 1, 10 ** 10), 'differs')
 
     def test_names(self):
         from photodup.dates import name_taken
@@ -879,6 +921,28 @@ class DateChangeTests(Base):
         undone = actions.undo_batch(self.db, result['batch'])
         self.assertEqual((undone['restored'], undone['failed']), (0, 1))
         self.assertEqual(os.stat(photo).st_mtime_ns, later)
+
+    def test_manual_date_for_any_file(self):
+        # «Установить указанную дату и время»: a typed date, also for files without a shooting date
+        from datetime import datetime
+        from photodup import dates
+        photo = self.write('a.jpg', exif_jpeg('2021:06:15 10:20:30', '+00:00'))
+        self.write('plain.jpg', b'\xff\xd8no exif\xff\xd9')
+        rows = dates.check_dates([self.root], use_names=False).rows
+        before = os.stat(photo).st_mtime_ns
+        when = datetime(2019, 3, 4, 5, 6, 7)
+        target = dates.to_ns(when)
+        jobs = [dict(r, target_ns=target, source='manual', taken=when.strftime('%Y-%m-%d %H:%M:%S')) for r in rows]
+        result = dates.apply_dates(self.db, jobs)
+        self.assertEqual((result['changed'], result['failed']), (2, 0))
+        for name in ('a.jpg', 'plain.jpg'):
+            self.assertTrue(dates.same_time(os.stat(self.root / name).st_mtime_ns, target))
+        with db.connect(self.db) as con:
+            texts = [queries.redate_texts(r) for r in con.execute('SELECT * FROM date_log ORDER BY id')]
+        self.assertEqual(texts[0][0], '2019-03-04 05:06:07 (Задана вручную)')
+        undone = actions.undo_batch(self.db, result['batch'])
+        self.assertEqual(undone['restored'], 2)
+        self.assertEqual(os.stat(photo).st_mtime_ns, before)
 
     def test_journal_export(self):
         from photodup import dates

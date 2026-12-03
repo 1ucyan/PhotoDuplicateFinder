@@ -1,10 +1,10 @@
 """Pages: rule-based batch cleanup and the folder overlap view."""
 import os
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QListWidget, QListWidgetItem,
-                               QScrollArea, QSplitter, QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QHBoxLayout, QListWidget, QListWidgetItem,
+                               QScrollArea, QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
 
 from .. import actions
@@ -12,10 +12,40 @@ from ..folders import folder_overlaps, folder_removal, remove_empty_folders
 from ..plan import CRITERIA, Rules, build_plan, plan_items
 from . import theme
 from .pages_main import Page, action_combo, result_text
-from .widgets import (ColumnBar, FolderList, button, confirm_removal, count, error, hrow, human, info,
-                      fit_list_height, install_path_menu, label, panel, reveal, setup_columns)
+from .widgets import (CheckListDelegate, ColumnBar, FolderList, HeaderSort, button, confirm_removal, count, error,
+                      hrow, human, info, fit_list_height, install_path_menu, label, panel, reveal, select_rows,
+                      selected_rows, setup_columns)
 
 SHOW_GROUPS = 1500
+
+
+class _FixedWidth(QObject):
+    """Keeps the rules column exactly as wide as the longest rule of «Если папки не решили».
+
+    The column does not follow the window: the plan on the right takes every change. Recomputed when
+    the list is shown and when the theme or the text size changes the font.
+    """
+
+    def __init__(self, scroll, box, criteria):
+        super().__init__(scroll)
+        self.scroll, self.box, self.criteria = scroll, box, criteria
+        criteria.installEventFilter(self)
+        self.fit()
+
+    def fit(self):
+        c = self.criteria
+        chrome = c.width() - c.viewport().width() if c.isVisible() else 2 * c.frameWidth() + 2
+        m = self.box.layout().contentsMargins()
+        inner = c.sizeHintForColumn(0) + chrome + m.left() + m.right() + 2      # 2: the panel's border
+        inner = max(inner, self.box.minimumSizeHint().width())                # buttons and the flag never cut
+        width = inner + self.scroll.verticalScrollBar().sizeHint().width() + 2 * self.scroll.frameWidth()
+        if self.scroll.width() != width or self.scroll.minimumWidth() != width:
+            self.scroll.setFixedWidth(width)
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Type.Show, QEvent.Type.StyleChange, QEvent.Type.FontChange, QEvent.Type.Polish):
+            QTimer.singleShot(0, self.fit)
+        return False
 
 
 class PlanPage(Page):
@@ -25,7 +55,10 @@ class PlanPage(Page):
         super().__init__(ctx, loader, nav)
         self.header('Пакетная очистка', 'Задайте правила один раз, и программа выберет оставляемый файл в каждой '
                                         'группе. Сначала вы видите план, файлы меняются только после «Применить план».')
-        split = QSplitter(Qt.Orientation.Horizontal)
+        split = QWidget()
+        split_lay = QHBoxLayout(split)
+        split_lay.setContentsMargins(0, 0, 0, 0)
+        split_lay.setSpacing(0)
 
         rules_box, lay = panel(spacing=8)
         rules = Rules.from_dict(ctx.cfg['rules'])
@@ -42,6 +75,8 @@ class PlanPage(Page):
         lay.addWidget(label('Перетащите, чтобы поменять порядок; снимите флажок, чтобы не учитывать.', 'Hint', wrap=True))
         self.criteria = QListWidget()
         self.criteria.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.criteria.setItemDelegate(CheckListDelegate(self.criteria))     # check boxes visible in any theme
+        self.criteria.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         order = rules.prefer + [c for c in CRITERIA if c not in rules.prefer]
         for key in order:
             item = QListWidgetItem(CRITERIA[key])
@@ -59,9 +94,12 @@ class PlanPage(Page):
         lay.addStretch(1)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         scroll.setWidget(rules_box)
-        scroll.setMinimumWidth(380)
-        split.addWidget(scroll)
+        self.rules_scroll = scroll
+        self._fixed = _FixedWidth(scroll, rules_box, self.criteria)
+        split_lay.addWidget(scroll)
 
         right = QWidget()
         rl = QVBoxLayout(right)
@@ -76,12 +114,12 @@ class PlanPage(Page):
                                                  (1, 'Папка', self.tree.itemFromIndex(ix).text(1))])
         self.tree.setUniformRowHeights(True)
         self.tree.itemDoubleClicked.connect(lambda item, col: item.toolTip(0) and reveal(item.toolTip(0)))
+        self.sorter = HeaderSort(self.tree, lambda *_: self.plan and self.show_plan(self.plan))
         rl.addWidget(self.tree, 1)
         self.apply_btn = button('Применить план', self.apply, 'Danger')
         self.apply_btn.setEnabled(False)
         rl.addWidget(hrow(label('Двойной щелчок показывает файл в папке.', 'Hint'), None, self.apply_btn))
-        split.addWidget(right)
-        split.setSizes([420, 860])
+        split_lay.addWidget(right, 1)
         self.root.addWidget(split, 1)
         self.busy_widgets += [self.build_btn]
         self.plan = []
@@ -147,12 +185,16 @@ class PlanPage(Page):
         self.summary.setText(f"{count(len(plan), 'группа', 'группы', 'групп')}: останется по одному файлу, "
                              f"{count(copies, 'копия уйдёт', 'копии уйдут', 'копий уйдут')}, {human(size)}.")
         self.tree.setUpdatesEnabled(False)
-        for it in plan[:SHOW_GROUPS]:
+        # A click on a column title orders the groups (and the copies inside each) by that column.
+        keys = {0: lambda f: os.path.basename(f['path']), 1: lambda f: os.path.dirname(f['path']),
+                2: lambda f: f['size']}
+        shown = self.sorter.sort(plan[:SHOW_GROUPS], {c: (lambda it, k=k: k(it.keeper)) for c, k in keys.items()})
+        for it in shown:
             top = QTreeWidgetItem([f"Останется: {os.path.basename(it.keeper['path'])}",
                                    os.path.dirname(it.keeper['path']), human(it.keeper['size'])])
             top.setForeground(0, keep_brush)
             top.setToolTip(0, it.keeper['path'])
-            for tgt in it.targets:
+            for tgt in self.sorter.sort(it.targets, keys):
                 child = QTreeWidgetItem([f"Убрать: {os.path.basename(tgt['path'])}", os.path.dirname(tgt['path']),
                                          human(tgt['size'])])
                 child.setForeground(0, remove_brush)
@@ -216,6 +258,7 @@ class FoldersPage(Page):
         self.table.itemSelectionChanged.connect(self._selection)
         self.table.itemDoubleClicked.connect(
             lambda item: reveal(self.rows[item.row()].other if item.column() == 1 else self.rows[item.row()].folder))
+        self.sorter = HeaderSort(self.table, lambda *_: self._fill(keep_selection=True))
 
         # Each button stands above the column whose folder it removes.
         self.remove_folder_btn = button('Удалить папку', lambda: self.remove(copy=False), 'Primary')
@@ -248,9 +291,18 @@ class FoldersPage(Page):
             self.loaded_for = sid
             self.ctx.run('Сравниваю папки', job, self.show)
 
+    SORT_KEYS = {0: lambda o: o.folder, 1: lambda o: o.other, 2: lambda o: o.percent, 3: lambda o: o.shared,
+                 4: lambda o: o.bytes}
+
     def show(self, result):
         rows, self.can_delete = result
         self.rows = rows[:3000]
+        self._fill()
+
+    def _fill(self, keep_selection=False):
+        """Rows in the order of the clicked column title (as found, if none was clicked)."""
+        chosen = {id(o) for o in self._selected()} if keep_selection else set()
+        self.rows = self.sorter.sort(self.rows, self.SORT_KEYS)
         self.table.setRowCount(len(self.rows))
         for i, o in enumerate(self.rows):
             values = (o.folder, o.other, f'{o.percent:.0f} %', f'{o.shared} из {o.total}', human(o.bytes))
@@ -261,6 +313,8 @@ class FoldersPage(Page):
                 elif j == 1:
                     item.setToolTip(self._copies_tip(o))
                 self.table.setItem(i, j, item)
+        if chosen:
+            select_rows(self.table, [i for i, o in enumerate(self.rows) if id(o) in chosen])
         self._selection()
 
     @staticmethod
@@ -273,7 +327,7 @@ class FoldersPage(Page):
         return '\n'.join(lines)
 
     def _selected(self):
-        return [self.rows[i] for i in sorted({ix.row() for ix in self.table.selectionModel().selectedRows()})]
+        return [self.rows[i] for i in selected_rows(self.table) if i < len(self.rows)]
 
     def _current(self):
         idx = self.table.currentIndex()

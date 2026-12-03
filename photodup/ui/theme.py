@@ -1,6 +1,7 @@
 """Visual tokens. The interface is a quiet "light table": nearly monochrome chrome, so the
 photos carry the colour. One accent (green = the file that stays), one warning colour
 (muted red = marked for removal)."""
+import os
 from string import Template
 
 LIGHT = dict(
@@ -77,8 +78,19 @@ QPushButton#Danger:disabled { color: $muted; border-color: $line; }
 QPushButton#Link { border: none; background: transparent; color: $accent; padding: 4px 2px; }
 QPushButton#Link:hover { text-decoration: underline; }
 
-QLineEdit, QComboBox, QSpinBox { background: $surface; border: 1px solid $line; border-radius: 7px; padding: 5px 8px; min-height: 18px; }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: $accent; }
+QLineEdit, QComboBox, QAbstractSpinBox { background: $surface; border: 1px solid $line; border-radius: 7px; padding: 5px 8px; min-height: 18px; }
+QLineEdit:focus, QComboBox:focus, QAbstractSpinBox:focus { border-color: $accent; }
+QAbstractSpinBox { padding-right: 26px; }
+QAbstractSpinBox::up-button, QAbstractSpinBox::down-button { subcontrol-origin: border; width: 22px;
+    border: none; border-left: 1px solid $line; background: transparent; }
+QAbstractSpinBox::up-button { subcontrol-position: top right; border-top-right-radius: 7px; }
+QAbstractSpinBox::down-button { subcontrol-position: bottom right; border-bottom-right-radius: 7px; }
+QAbstractSpinBox::up-button:hover, QAbstractSpinBox::down-button:hover { background: $sunken; }
+QAbstractSpinBox::up-button:pressed, QAbstractSpinBox::down-button:pressed { background: $line; }
+QAbstractSpinBox::up-arrow { image: url("$arrow_up"); width: 10px; height: 10px; }
+QAbstractSpinBox::down-arrow { image: url("$arrow_down"); width: 10px; height: 10px; }
+QAbstractSpinBox::up-arrow:disabled, QAbstractSpinBox::up-arrow:off { image: url("$arrow_up_off"); }
+QAbstractSpinBox::down-arrow:disabled, QAbstractSpinBox::down-arrow:off { image: url("$arrow_down_off"); }
 QComboBox QAbstractItemView { background: $surface; border: 1px solid $line; selection-background-color: $accent_soft; selection-color: $text; }
 
 QTableView, QTreeView, QListWidget, QTreeWidget { background: $surface; alternate-background-color: $surface;
@@ -199,5 +211,52 @@ def apply(app, mode, font_scale=None):
                       (QPalette.ColorRole.ToolTipBase, 'surface'), (QPalette.ColorRole.ToolTipText, 'text')):
         pal.setColor(role, QColor(t[key]))
     app.setPalette(pal)
-    app.setStyleSheet(scaled_pt(QSS.substitute(t), _scale))
+    # Sizes are scaled before the image paths go in: a folder name must never be read as a size.
+    app.setStyleSheet(Template(scaled_pt(QSS.template, _scale)).substitute(t, **arrow_images(t)))
     return t
+
+
+_arrow_dir = None
+
+
+def arrow_images(t):
+    """Paths of the spin box arrows in the theme's colours, for the style sheet.
+
+    A style sheet that gives number fields a border must also give their arrows an image, or Windows
+    draws no arrows at all. The arrows are drawn once per colour into a temporary folder (1x and @2x
+    for high-DPI screens), so the program needs no image files of its own.
+    """
+    global _arrow_dir
+    import atexit
+    import shutil
+    import tempfile
+    if _arrow_dir is None or not os.path.isdir(_arrow_dir):
+        _arrow_dir = tempfile.mkdtemp(prefix='photodup-ui-')
+        atexit.register(shutil.rmtree, _arrow_dir, True)
+    out = {}
+    for name, color in (('arrow_up', t['muted']), ('arrow_down', t['muted']),
+                        ('arrow_up_off', t['line']), ('arrow_down_off', t['line'])):
+        path = os.path.join(_arrow_dir, f"{name.split('_')[1]}-{color.lstrip('#')}.png")
+        if not os.path.exists(path):
+            _draw_arrow(path, color, name.startswith('arrow_up'))
+        out[name] = path.replace(os.sep, '/')
+    return out
+
+
+def _draw_arrow(path, color, up):
+    """A small chevron, 10 px and 20 px (path@2x.png)."""
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QColor, QImage, QPainter, QPen
+    for ratio, target in ((1, path), (2, path[:-4] + '@2x.png')):
+        size = 10 * ratio
+        img = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(color), 1.6 * ratio, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                      Qt.PenJoinStyle.RoundJoin))
+        k = size / 10
+        y0, y1 = (6.5, 3.5) if up else (3.5, 6.5)
+        p.drawPolyline([QPointF(2 * k, y0 * k), QPointF(5 * k, y1 * k), QPointF(8 * k, y0 * k)])
+        p.end()
+        img.save(target, 'PNG')

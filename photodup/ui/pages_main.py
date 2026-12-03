@@ -9,8 +9,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFrame, 
 
 from .. import actions, queries
 from ..scan import scan
-from .widgets import (FolderList, LightTable, PhotoCard, button, confirm_removal, copy_text, count, date_of,
-                      error, hrow, human, info, install_path_menu, label, open_file, panel, reveal, setup_columns)
+from .widgets import (FolderList, HeaderSort, LightTable, PhotoCard, button, confirm_removal, copy_text, count,
+                      date_of, error, hrow, human, info, install_path_menu, label, open_file, panel, reveal,
+                      same_width, setup_columns)
 
 ACTION_ITEMS = list(actions.ACTIONS.items())
 
@@ -153,6 +154,8 @@ class ScanPage(Page):
         copy_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Copy), self.errors)
         copy_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
         copy_shortcut.activated.connect(lambda: self._copy_rows(self._selected_error_rows()))
+        self.error_data = []
+        self.errors_sort = HeaderSort(self.errors, lambda *_: self._fill_errors())
         self.errors_hint = label('Правая кнопка мыши: показать файл в папке или скопировать текст ошибки. '
                                  'Ctrl+C копирует выделенные строки.', 'Hint', wrap=True)
         self.root.addWidget(self.errors_title)
@@ -302,16 +305,22 @@ class ScanPage(Page):
                 f"Отсеяно по началу и концу: {m['partial_reads'] + m['partial_hits']:,}. "
                 f"Побайтовых сверок: {m['compare_reads']:,}, из кеша: {m['compare_hits']:,}.".replace(',', ' '))
         self.open_btn.setVisible(bool(s['groups']))
-        self.errors.setRowCount(len(errors))
         stages = {'index': 'Обход', 'hash': 'Чтение', 'compare': 'Сверка', 'recheck': 'Проверка', 'scan': 'Поиск'}
-        for i, r in enumerate(errors):
-            for j, v in enumerate((stages.get(r['stage'], r['stage']), r['path'], r['message'])):
-                item = QTableWidgetItem(v or '')
-                if j:
-                    item.setToolTip(v or '')
-                self.errors.setItem(i, j, item)
+        self.error_data = [(stages.get(r['stage'], r['stage']) or '', r['path'] or '', r['message'] or '')
+                           for r in errors]
+        self._fill_errors()
         self.errors_title.setText(f'Ошибки и пропуски: {len(errors)}')
         self._show_errors(bool(errors))
+
+    def _fill_errors(self):
+        self.error_data = self.errors_sort.sort(self.error_data, {c: (lambda r, c=c: r[c]) for c in range(3)})
+        self.errors.setRowCount(len(self.error_data))
+        for i, values in enumerate(self.error_data):
+            for j, v in enumerate(values):
+                item = QTableWidgetItem(v)
+                if j:
+                    item.setToolTip(v)
+                self.errors.setItem(i, j, item)
 
 
 # --- groups --------------------------------------------------------------------------------
@@ -324,12 +333,13 @@ class GroupsModel(QAbstractTableModel):
         super().__init__()
         self.ctx = ctx
         self.rows, self.more, self.sid, self.pattern = [], False, None, None
-        self.order, self.kind = 'waste', 'all'
+        self.order, self.kind, self.descending = 'waste', 'all', None
+        self.head = list(self.HEAD)
 
-    def reset(self, sid, pattern=None, order='waste', kind='all'):
+    def reset(self, sid, pattern=None, order='waste', kind='all', descending=None):
         self.beginResetModel()
         self.rows, self.sid, self.pattern, self.more = [], sid, pattern or None, sid is not None
-        self.order, self.kind = order or 'waste', kind or 'all'
+        self.order, self.kind, self.descending = order or 'waste', kind or 'all', descending
         self.endResetModel()
         if self.more:
             self.fetchMore(QModelIndex())
@@ -342,8 +352,15 @@ class GroupsModel(QAbstractTableModel):
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
-            return self.HEAD[section]
+            return self.head[section]
         return None
+
+    def setHeaderData(self, section, orientation, value, role=Qt.ItemDataRole.EditRole):
+        if orientation != Qt.Orientation.Horizontal or not 0 <= section < len(self.head):
+            return False
+        self.head[section] = str(value)
+        self.headerDataChanged.emit(orientation, section, section)
+        return True
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         r = self.rows[index.row()]
@@ -359,7 +376,7 @@ class GroupsModel(QAbstractTableModel):
     def fetchMore(self, parent=QModelIndex()):
         with self.ctx.db_connect() as con:
             new = [dict(r) for r in queries.group_rows(con, self.sid, self.PAGE, len(self.rows), self.pattern,
-                                                        self.order, self.kind)]
+                                                        self.order, self.kind, self.descending)]
         self.more = len(new) == self.PAGE
         if new:
             self.beginInsertRows(QModelIndex(), len(self.rows), len(self.rows) + len(new) - 1)
@@ -410,7 +427,10 @@ class GroupsPage(Page):
         ui = ctx.cfg.get('ui', {})
         self.order.setCurrentIndex(max(0, self.order.findData(ui.get('groups_order', 'waste'))))
         self.kind.setCurrentIndex(max(0, self.kind.findData(ui.get('groups_kind', 'all'))))
-        self.order.currentIndexChanged.connect(self.reload)
+        order = self.order.currentData()
+        saved_desc = ui.get('groups_desc')
+        self.descending = saved_desc if isinstance(saved_desc, bool) else queries.GROUP_DESCENDING[order]
+        self.order.currentIndexChanged.connect(self._order_chosen)
         self.kind.currentIndexChanged.connect(self.reload)
         ll.addWidget(hrow(self.order, self.kind, stretch_at=0))
         self.model = GroupsModel(ctx)
@@ -422,6 +442,9 @@ class GroupsPage(Page):
         self.table.setShowGrid(False)
         setup_columns(self.table, ctx, 'groups', left=(2,), widths={0: 64, 1: 90}, fixed=(0, 1), stretch=2)
         install_path_menu(self.table, lambda ix: [(2, 'Оставляемый файл', self.model.rows[ix.row()]['reference'])])
+        # A click on «Копий», «Лишнее» or «Файл» orders the groups by it; the list «Порядок групп» follows.
+        self.sorter = HeaderSort(self.table, self._header_sort, column=self.ORDER_COLUMNS.get(order),
+                                 descending=self.descending)
         self.table.selectionModel().currentRowChanged.connect(lambda cur, prev: self.show_group())
         self.table.selectionModel().selectionChanged.connect(lambda *_: self._update_buttons())
         ll.addWidget(self.table, 1)
@@ -433,10 +456,18 @@ class GroupsPage(Page):
         rl.setSpacing(10)
         # Buttons on top, above the previews; under them one line about the group.
         self.action = action_combo(ctx)
-        self.remove_marked = button('Убрать отмеченные', lambda: self.remove(False), 'Danger')
-        self.remove_all = button('Убрать все копии', lambda: self.remove(True))
+        self.remove_keeper = button('Убрать оставляемый', self.remove_keeper_file,
+                                    tip='Убрать файл в зелёной рамке. Его копии остаются, одна из них '
+                                        'становится оставляемой.')
+        self.remove_all = button('Убрать все копии', lambda: self.remove(True),
+                                 tip='Убрать все файлы группы, кроме оставляемого. Если слева выделено несколько '
+                                     'групп — во всех выделенных группах.')
+        self.remove_marked = button('Убрать отмеченные', lambda: self.remove(False), 'Danger',
+                                    tip='Убрать копии с красной рамкой (клавиша Delete).')
         self.marked_label = label('', 'Muted')
-        rl.addWidget(hrow(self.action, self.remove_all, self.remove_marked, None, self.marked_label))
+        self._same_width = same_width(self.remove_keeper, self.remove_all, self.remove_marked, self.action)
+        rl.addWidget(hrow(self.remove_keeper, self.remove_all, self.remove_marked, self.action, None,
+                          self.marked_label))
         self.group_title = label('', 'CardName')
         self.group_meta = label('', 'Muted')
         self.group_meta.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -454,12 +485,28 @@ class GroupsPage(Page):
         if saved:
             split.restoreState(QByteArray.fromBase64(saved.encode('ascii')))
         self.root.addWidget(split, 1)
-        self.busy_widgets += [self.remove_marked, self.remove_all]
+        self.busy_widgets += [self.remove_marked, self.remove_all, self.remove_keeper]
         self.delete_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Delete), self)
         self.delete_shortcut.activated.connect(lambda: self.remove(False))
         self.cards, self.gid, self.can_delete = [], None, False
         ctx.scan_changed.connect(self.reload)
         ctx.data_changed.connect(self.reload)
+        self.reload()
+
+    ORDER_COLUMNS = {'copies': 0, 'waste': 1, 'name': 2}
+
+    def _header_sort(self, column, descending):
+        key = {v: k for k, v in self.ORDER_COLUMNS.items()}[column]
+        self.descending = descending
+        self.order.blockSignals(True)
+        self.order.setCurrentIndex(max(0, self.order.findData(key)))
+        self.order.blockSignals(False)
+        self.reload()
+
+    def _order_chosen(self):
+        key = self.order.currentData()
+        self.descending = queries.GROUP_DESCENDING.get(key, True)
+        self.sorter.set(self.ORDER_COLUMNS.get(key), self.descending)
         self.reload()
 
     def reload(self):
@@ -472,7 +519,8 @@ class GroupsPage(Page):
                 except ValueError as e:
                     self.banner.setText(str(e))
         self.banner.setVisible(self.ctx.sid is not None and not self.can_delete)
-        self.model.reset(self.ctx.sid, self.search.text().strip(), self.order.currentData(), self.kind.currentData())
+        self.model.reset(self.ctx.sid, self.search.text().strip(), self.order.currentData(), self.kind.currentData(),
+                         self.descending)
         row = self.model.row_of(keep_gid) if keep_gid is not None else -1
         if self.model.rowCount():
             self.table.setCurrentIndex(self.model.index(row if row >= 0 else 0, 0))
@@ -517,13 +565,20 @@ class GroupsPage(Page):
 
         def done(r):
             ctx.data_changed.emit()
-            info(self, 'Готово', result_text(r, action))
+            self._report(r, action)
         ctx.run('Обработка копий', job, done, lambda e: (ctx.data_changed.emit(), e and error(self, str(e))))
+
+    def _report(self, r, action):
+        """No «Готово» after a removal here: the list and the previews show the result. A message
+        appears only when some files were not processed."""
+        if r.get('failed') or r.get('stopped') or r.get('skipped_groups'):
+            info(self, 'Не все файлы обработаны', result_text(r, action))
 
     def ui_state(self):
         """What GroupsPage remembers between runs (saved by the main window on exit)."""
         return {'groups_split': bytes(self.split.saveState().toBase64()).decode('ascii'),
-                'groups_order': self.order.currentData(), 'groups_kind': self.kind.currentData()}
+                'groups_order': self.order.currentData(), 'groups_kind': self.kind.currentData(),
+                'groups_desc': bool(self.descending)}
 
     def show_group(self):
         idx = self.table.currentIndex()
@@ -558,13 +613,14 @@ class GroupsPage(Page):
         groups = self._selected_groups()
         ok = self.can_delete and not self.ctx.busy
         self.remove_marked.setEnabled(ok and bool(marked) and len(groups) <= 1)
+        self.remove_keeper.setEnabled(ok and bool(copies) and len(groups) <= 1
+                                      and any(c.role == 'keep' for c in self.cards))
+        # The buttons keep one width, so the number of groups goes to the line next to them.
         if len(groups) > 1:
-            self.remove_all.setText(f"Убрать все копии в {count(len(groups), 'группе', 'группах', 'группах')}")
             self.remove_all.setEnabled(ok)
-            self.marked_label.setText(f"Выбрано групп: {len(groups)}, лишнее: "
+            self.marked_label.setText(f"Выбрано {count(len(groups), 'группа', 'группы', 'групп')}, лишнее "
                                       f"{human(sum(g['size'] * (g['copies'] - 1) for g in groups))}")
         else:
-            self.remove_all.setText('Убрать все копии')
             self.remove_all.setEnabled(ok and bool(copies))
             self.marked_label.setText(f'Отмечено: {len(marked)}' if marked else '')
 
@@ -606,5 +662,35 @@ class GroupsPage(Page):
 
         def done(r):
             ctx.data_changed.emit()
-            info(self, 'Готово', result_text(r, action))
+            self._report(r, action)
+        ctx.run('Обработка копий', job, done, lambda e: (ctx.data_changed.emit(), e and error(self, str(e))))
+
+    def remove_keeper_file(self):
+        """«Убрать оставляемый»: the file in the green frame goes, its copies stay. The first copy not
+        marked for removal becomes the kept file before the operation, in the same step."""
+        if len(self._selected_groups()) > 1 or not self.cards or not self.can_delete or self.ctx.busy:
+            return
+        keeper = next((c for c in self.cards if c.role == 'keep'), None)
+        others = [c for c in self.cards if c is not keeper]
+        if keeper is None or not others:
+            return
+        heir = next((c for c in others if c.role != 'remove'), others[0])
+        action = self.action.currentData()
+        text = (f"{actions.ACTIONS[action]}: оставляемый файл, {human(keeper.data['size'])}:\n{keeper.path}\n\n"
+                f"Оставляемым станет:\n{heir.path}")
+        if len(others) > 1:
+            text += f"\n\nОстальные {count(len(others) - 1, 'копия остаётся', 'копии остаются', 'копий остаются')} на месте."
+        text += '\n\nПеред операцией файл будет заново сверен с тем, что остаётся.'
+        if not confirm_removal(self.ctx, self, 'Подтвердите', text, actions.ACTIONS[action]):
+            return
+        ctx, sid, cfg = self.ctx, self.ctx.sid, self.ctx.cfg
+        items = [(self.gid, heir.data['id'], [keeper.data['id']])]
+
+        def job(cancel, progress):
+            return actions.apply_plan(ctx.db, sid, items, action=action, quarantine_dir=cfg['quarantine_dir'],
+                                      companions=cfg['companions'], cancel=cancel, progress=progress)
+
+        def done(r):
+            ctx.data_changed.emit()
+            self._report(r, action)
         ctx.run('Обработка копий', job, done, lambda e: (ctx.data_changed.emit(), e and error(self, str(e))))

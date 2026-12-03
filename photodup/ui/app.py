@@ -333,7 +333,7 @@ def smoke():
 
     app = QApplication.instance() or QApplication(['smoke'])
     try:
-        _smoke_steps(app, errors)
+        _smoke_steps(app, errors, shown)
     except Exception:
         errors.append(traceback.format_exc())
     if errors:
@@ -350,9 +350,11 @@ def smoke():
     return 0
 
 
-def _smoke_steps(app, errors):
+def _smoke_steps(app, errors, shown):
+    """shown: messages the patched info() and error() received."""
     import tempfile
-    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtCore import QEventLoop, Qt, QTimer
+    from PySide6.QtWidgets import QApplication
     from . import theme
     from .. import scan as scanmod
     with tempfile.TemporaryDirectory() as tmp:
@@ -373,6 +375,9 @@ def _smoke_steps(app, errors):
         for name in ('a.jpg', 'b.png'):
             if (root / 'Archive' / name).exists():
                 (root / 'Backup' / name).write_bytes((root / 'Archive' / name).read_bytes())
+        for sub in ('Phone', 'Phone2'):                # a pair of its own for «Убрать оставляемый»
+            (root / sub).mkdir()
+            (root / sub / 'c.jpg').write_bytes(b'phone photo ' * 400)
         db = Path(tmp) / 'smoke.sqlite3'
         scanmod.scan(db, [root])                       # real BLAKE3: checks the bundled library too
         modules = ['blake3', 'PIL', 'pillow_heif', '_pillow_heif', 'send2trash']
@@ -422,6 +427,16 @@ def _smoke_steps(app, errors):
             window.navlist.setCurrentRow(i)
             pump()
             wait_idle()
+        # number fields: the arrows are drawn into image files the style sheet points to
+        for name, path in theme.arrow_images(theme.tokens('light')).items():
+            if not (os.path.isfile(path) and os.path.isfile(path[:-4] + '@2x.png')):
+                errors.append(f'spin box arrow {name} missing: {path}')
+        # an empty light table: the hint runs across the whole section
+        similar_page = window.nav('similar')
+        pump(80)
+        hint, area = similar_page.light.empty, similar_page.light.scroll.viewport()
+        if not hint.isVisible() or hint.width() < area.width() - 40:
+            errors.append(f'empty hint is not as wide as its section: {hint.width()} of {area.width()} px')
         groups = window.nav('groups')
         pump()
         if groups.model.rowCount() < 1:
@@ -440,9 +455,31 @@ def _smoke_steps(app, errors):
         # several groups selected on the left: «Убрать все копии» names how many
         groups.table.selectAll()
         pump(50)
-        if groups.model.rowCount() > 1 and 'группах' not in groups.remove_all.text():
-            errors.append(f'multi-group selection not reflected: {groups.remove_all.text()!r}')
+        if groups.model.rowCount() > 1 and ('Выбрано' not in groups.marked_label.text()
+                                            or not groups.remove_all.isEnabled() or groups.remove_keeper.isEnabled()):
+            errors.append(f'multi-group selection not reflected: {groups.marked_label.text()!r}')
         groups.table.clearSelection()
+        groups.table.selectRow(0)
+        pump(50)
+        widths = {w.width() for w in (groups.remove_keeper, groups.remove_all, groups.remove_marked, groups.action)}
+        if len(widths) != 1:
+            errors.append(f'duplicates buttons differ in width: {widths}')
+        # a click on a column title sorts the groups and sets «Порядок групп»; a second click reverses
+        groups.sorter._clicked(2)
+        pump(50)
+        names = [os.path.basename(r['reference']).casefold() for r in groups.model.rows]
+        if groups.order.currentData() != 'name' or names != sorted(names) or \
+                not groups.model.headerData(2, Qt.Orientation.Horizontal).endswith('↑'):
+            errors.append(f'groups not sorted by the clicked title: {names}')
+        groups.sorter._clicked(2)
+        pump(50)
+        names = [os.path.basename(r['reference']).casefold() for r in groups.model.rows]
+        if names != sorted(names, reverse=True):
+            errors.append(f'second click did not reverse the groups: {names}')
+        groups.order.setCurrentIndex(0)
+        pump(50)
+        if groups.descending is not True or not groups.model.headerData(1, Qt.Orientation.Horizontal).endswith('↓'):
+            errors.append('«Порядок групп» did not move the arrow back to «Лишнее»')
         groups.table.selectRow(0)
         # column layouts: every edge draggable, the table exactly as wide as its area; a window resize
         # changes only the stretch columns, a drag moves only the dragged edge
@@ -478,12 +515,36 @@ def _smoke_steps(app, errors):
             pump(80)
             fits('after a narrower window')
         # «Если папки не решили»: the list is exactly as tall as its rows, nothing empty under the last
-        window.nav('plan')
+        plan_page = window.nav('plan')
         pump(80)
-        crit = window.nav('plan').criteria
+        crit = plan_page.criteria
         rows = sum(crit.sizeHintForRow(i) for i in range(crit.count()))
         if crit.count() == 0 or rows <= 0 or not (rows <= crit.viewport().height() <= rows + 6):
             errors.append(f'criteria list: rows {rows} px, list area {crit.viewport().height()} px')
+        # the rules column is as wide as the longest rule and does not follow the window
+        rules_width = plan_page.rules_scroll.width()
+        if crit.sizeHintForColumn(0) > crit.viewport().width():
+            errors.append(f'longest rule cut: {crit.sizeHintForColumn(0)} px in {crit.viewport().width()} px')
+        window.resize(window.width() + 160, window.height())
+        pump(80)
+        if plan_page.rules_scroll.width() != rules_width:
+            errors.append(f'rules column changed with the window: {rules_width} -> {plan_page.rules_scroll.width()}')
+        window.resize(window.width() - 160, window.height())
+        pump(80)
+        # a click on a rule's box toggles it (the box is drawn by the program, see CheckListDelegate)
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QMouseEvent
+        item = crit.item(0)
+        before = item.checkState()
+        centre = QPointF(crit.itemDelegate()._box(crit.visualItemRect(item)).center())
+        for kind, buttons in ((QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+                              (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)):
+            QApplication.sendEvent(crit.viewport(), QMouseEvent(kind, centre, crit.viewport().mapToGlobal(centre),
+                                                                Qt.MouseButton.LeftButton, buttons,
+                                                                Qt.KeyboardModifier.NoModifier))
+        if crit.item(0).checkState() == before:
+            errors.append('a click on a rule\'s check box did not toggle it')
+        crit.item(0).setCheckState(before)
         window.nav('groups')
         pump(50)
         # corner icons are drawn
@@ -533,6 +594,12 @@ def _smoke_steps(app, errors):
             header = folders.table.horizontalHeader()
             if abs(folders.remove_copy_btn.x() - header.sectionViewportPosition(1)) > 6:
                 errors.append('"Удалить копию папки" is not above its column')
+            folders.sorter._clicked(0)
+            pump(20)
+            listed = [folders.table.item(i, 0).text() for i in range(folders.table.rowCount())]
+            if listed != [o.folder for o in folders.rows] or [t.casefold() for t in listed] != \
+                    sorted(t.casefold() for t in listed) or len(folders._selected()) != len(folders.rows):
+                errors.append(f'folders not sorted by «Папка» (or selection lost): {listed}')
             backup = str(root / 'Backup')
             pairs = [(o.folder, o.other) for o in folders.rows]
             if len({frozenset(p) for p in pairs}) != len(pairs):
@@ -553,6 +620,31 @@ def _smoke_steps(app, errors):
                     errors.append('folder removal touched the kept folder')
                 if (root / 'Backup').exists() and any((root / 'Backup').iterdir()):
                     errors.append(f'Backup not emptied: {[p.name for p in (root / "Backup").iterdir()]}')
+        # «Убрать оставляемый»: the green file goes, its copy stays and becomes the kept one; no «Готово»
+        groups = window.nav('groups')
+        pump()
+        row = next((i for i, r in enumerate(groups.model.rows) if 'Phone' in (r['reference'] or '')), -1)
+        if row < 0:
+            errors.append('no Phone group for «Убрать оставляемый»')
+        else:
+            groups.table.clearSelection()
+            groups.table.selectRow(row)
+            pump(50)
+            keeper = next(c.path for c in groups.cards if c.role == 'keep')
+            heir = next(c.path for c in groups.cards if c.role != 'keep')
+            groups.action.setCurrentIndex(groups.action.findData('quarantine'))
+            window.ctx.save(no_confirm=True, quarantine_dir=str(root.parent / 'quarantine'))
+            messages = len(shown)
+            if not groups.remove_keeper.isEnabled():
+                errors.append('«Убрать оставляемый» is disabled')
+            groups.remove_keeper_file()
+            wait_idle()
+            pump(50)
+            window.ctx.save(no_confirm=False)
+            if os.path.exists(keeper) or not os.path.exists(heir):
+                errors.append(f'«Убрать оставляемый»: kept file still there or its copy gone ({keeper}, {heir})')
+            if len(shown) != messages:
+                errors.append(f'a message after removal on «Дубликаты»: {shown[messages:]}')
         # «Смена даты»: file dates follow the shooting date in EXIF, the journal gives the old ones back
         import struct
         from datetime import datetime
@@ -605,6 +697,26 @@ def _smoke_steps(app, errors):
                 if st.st_mtime_ns != old or (old_created is not None and
                                              not datesmod.same_time(datesmod.created_ns(st), old_created)):
                     errors.append('dates: undo did not restore the previous dates')
+            # «Установить указанную дату и время» for the selected file
+            dates_page = window.nav('dates')
+            dates_page.filter.setCurrentIndex(dates_page.filter.findData('all'))
+            dates_page.check()
+            wait_idle()
+            pump(50)
+            dates_page.table.selectRow(0)
+            pump(20)
+            from PySide6.QtCore import QDate, QDateTime, QTime
+            dates_page.manual.setDateTime(QDateTime(QDate(2020, 2, 3), QTime(4, 5, 6)))
+            if not dates_page.manual_btn.isEnabled():
+                errors.append('dates: «Установить указанную дату и время» disabled with a row selected')
+            dates_page.apply_manual()
+            wait_idle()
+            pump(50)
+            manual = int(datetime(2020, 2, 3, 4, 5, 6).timestamp()) * 10 ** 9
+            st = os.stat(shot)
+            if not datesmod.same_time(st.st_mtime_ns, manual) or (
+                    sys.platform == 'win32' and not datesmod.same_time(datesmod.created_ns(st), manual)):
+                errors.append(f'dates: the typed date was not set ({st.st_mtime_ns} != {manual})')
         # journal export and the remembered window layout
         from .. import queries
         with window.ctx.db_connect() as con:

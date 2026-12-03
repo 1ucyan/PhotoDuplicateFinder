@@ -117,6 +117,14 @@ def preview(path, box):
             img, facts = _image_preview(path, box)
     except Exception:
         img = None
+    if ext in ('mov', 'mp4', 'm4v'):
+        try:
+            from .dates import video_duration
+            length = video_duration(path)
+            if length:
+                facts['duration'] = length      # shown on the thumbnail
+        except Exception:                       # a damaged header: no length, the thumbnail still shows
+            pass
     if img is None:
         try:
             img = shell_thumbnail(path, max(box))

@@ -2,14 +2,14 @@
 import os
 from datetime import datetime
 
-from PySide6.QtCore import QStandardPaths, Qt
+from PySide6.QtCore import QDate, QDateTime, QStandardPaths, Qt, QTime
 from PySide6.QtGui import QBrush, QColor
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QListWidget, QListWidgetItem,
-                               QMenu, QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDateTimeEdit, QFileDialog, QListWidget,
+                               QListWidgetItem, QMenu, QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
+                               QVBoxLayout, QWidget)
 
 from .. import actions, queries
-from ..dates import SOURCES, apply_dates, check_dates, local_text, same_time
+from ..dates import SOURCES, apply_dates, check_dates, local_text, row_state, same_time, to_ns
 from ..db import connect, exclusive_operation, prune_history, vacuum
 from ..fsutil import QUARANTINE_NAME
 from ..importcheck import copy_missing, import_check
@@ -17,8 +17,9 @@ from ..similar import find_similar
 from .pages_main import Page, action_combo, result_text
 from . import theme
 from .theme import FONT_SCALES
-from .widgets import (FolderList, LightTable, PathPicker, PhotoCard, ask, button, confirm_removal, count, date_of,
-                      error, hrow, human, info, install_path_menu, label, panel, reveal, setup_columns)
+from .widgets import (FolderList, HeaderSort, LightTable, PathPicker, PhotoCard, ask, button, confirm_removal, count,
+                      date_of, error, hrow, human, info, install_path_menu, label, panel, reveal, select_rows,
+                      selected_rows, setup_columns)
 
 
 def _table(ctx, key, headers, left=(), widths=None, fixed=(), stretch=None):
@@ -237,10 +238,23 @@ class DatesPage(Page):
         self.table.itemSelectionChanged.connect(self._update_button)
         self.table.itemDoubleClicked.connect(lambda item: reveal(self.shown[item.row()]['path']))
         install_path_menu(self.table, lambda ix: [(0, 'Файл', self.shown[ix.row()]['path'])])
+        self.sorter = HeaderSort(self.table, lambda *_: self._show_rows(), column=0)
         self.root.addWidget(self.table, 1)
         self.apply_btn = button('Сменить даты', self.apply, 'Primary')
         self.root.addWidget(hrow(label('Выделите строки, чтобы сменить даты только у них.', 'Muted'), None,
                                  self.apply_btn))
+        # Any date and time, typed in or changed with the arrows, for the selected files.
+        self.manual = QDateTimeEdit()
+        self.manual.setDisplayFormat('dd.MM.yyyy HH:mm:ss')
+        self.manual.setDateTimeRange(QDateTime(QDate(1980, 1, 1), QTime(0, 0)),
+                                     QDateTime(QDate(2099, 12, 31), QTime(23, 59, 59)))
+        now = QDateTime.currentDateTime()
+        self.manual.setDateTime(QDateTime(now.date(), QTime(now.time().hour(), now.time().minute())))
+        self.manual.setToolTip('Дата и время, которые станут датой создания и датой изменения выделенных файлов. '
+                               'Щёлкните на число и меняйте его стрелками или колесом мыши.')
+        self.manual_btn = button('Установить указанную дату и время', self.apply_manual, 'Primary')
+        self.root.addWidget(hrow(label('Дата и время для выделенных файлов', 'Muted'), self.manual, None,
+                                 self.manual_btn))
         self.busy_widgets += [self.check_btn]
         self.result, self.shown = None, []
         self._update_button()
@@ -267,12 +281,16 @@ class DatesPage(Page):
         self.summary.setText(text)
         self._show_rows()
 
+    SORT_KEYS = {0: lambda r: r['path'], 1: lambda r: r['taken'], 2: lambda r: SOURCES.get(r['source'], ''),
+                 3: lambda r: r['created_ns'], 4: lambda r: r['mtime_ns']}
+
     def _show_rows(self):
         if self.result is None:
             return
+        chosen = {self.shown[i]['path'] for i in selected_rows(self.table) if i < len(self.shown)}
         want = self.filter.currentData()
         rows = [r for r in self.result.rows if want == 'all' or r['state'] == want]
-        rows.sort(key=lambda r: r['path'].lower())
+        rows = self.sorter.sort(rows, self.SORT_KEYS)          # by the clicked column title, by file at first
         self.shown = rows[:self.SHOW]
         t = theme.tokens(self.ctx.cfg['theme'])
         differs = QBrush(QColor(t['danger']))
@@ -292,6 +310,8 @@ class DatesPage(Page):
                     item.setForeground(differs)
                 self.table.setItem(i, j, item)
         self.table.setUpdatesEnabled(True)
+        if chosen:
+            select_rows(self.table, [i for i, r in enumerate(self.shown) if r['path'] in chosen])
         if len(rows) > self.SHOW:
             self.summary.setText(self.summary.text().split(' Показаны')[0] +
                                  f' Показаны первые {self.SHOW} из {len(rows)}.')
@@ -299,15 +319,19 @@ class DatesPage(Page):
 
     def _targets(self):
         """Rows «Сменить даты» works on: the selected ones, or every row whose date differs."""
-        selected = sorted({ix.row() for ix in self.table.selectionModel().selectedRows()})
+        selected = self._selected()
         if selected:
-            return [self.shown[i] for i in selected if self.shown[i]['state'] == 'differs']
+            return [r for r in selected if r['state'] == 'differs']
         return [r for r in (self.result.rows if self.result else []) if r['state'] == 'differs']
+
+    def _selected(self):
+        return [self.shown[i] for i in selected_rows(self.table) if i < len(self.shown)]
 
     def _update_button(self):
         n = len(self._targets())
         self.apply_btn.setText(f'Сменить даты: {n}' if n else 'Сменить даты')
         self.apply_btn.setEnabled(bool(n) and not self.ctx.busy)
+        self.manual_btn.setEnabled(bool(self._selected()) and not self.ctx.busy)
 
     def busy_changed(self, busy):
         self._update_button()
@@ -321,16 +345,42 @@ class DatesPage(Page):
                                          'Прежние даты сохраняются в журнале, их можно вернуть кнопкой '
                                          '«Вернуть прежние даты».', 'Сменить даты'):
             return
+        self._run(rows, {r['path']: r['target_ns'] for r in rows})
+
+    def apply_manual(self):
+        """«Установить указанную дату и время»: the typed date becomes the creation and modification date
+        of every selected file, whatever its shooting date. Undone from the journal like «Сменить даты»."""
+        rows = self._selected()
+        if not rows or self.ctx.busy:
+            return
+        d, t = self.manual.date(), self.manual.time()
+        when = datetime(d.year(), d.month(), d.day(), t.hour(), t.minute(), t.second())
+        text = when.strftime('%d.%m.%Y %H:%M:%S')
+        try:
+            target = to_ns(when)
+        except (OverflowError, OSError, ValueError):
+            error(self, f'Эту дату нельзя записать в файл: {text}.')
+            return
+        if not ask(self, 'Установить дату и время', f"Дата создания и дата изменения станут {text} у "
+                                                   f"{count(len(rows), 'файла', 'файлов', 'файлов')}.\n\nСамо фото не "
+                                                   'меняется. Прежние даты сохраняются в журнале, их можно вернуть '
+                                                   'кнопкой «Вернуть прежние даты».', 'Установить'):
+            return
+        jobs = [dict(r, target_ns=target, source='manual', taken=when.strftime('%Y-%m-%d %H:%M:%S')) for r in rows]
+        self._run(jobs, {r['path']: target for r in rows})
+
+    def _run(self, rows, new_ns):
+        """Write the dates; rows of the check that changed get their new dates and state."""
         db = self.ctx.db
 
         def done(r):
             changed = r['changed_paths']
             for row in self.result.rows:
                 if row['path'] in changed:
-                    row['mtime_ns'] = row['target_ns']
+                    row['mtime_ns'] = new_ns[row['path']]
                     if row['created_ns'] is not None:
-                        row['created_ns'] = row['target_ns']
-                    row['state'] = 'same'
+                        row['created_ns'] = new_ns[row['path']]
+                    row['state'] = row_state(row['target_ns'], row['created_ns'], row['mtime_ns'])
             self.ctx.data_changed.emit()
             self.show(self.result)
             text = f"Даты изменены: {count(r['changed'], 'файл', 'файла', 'файлов')}."
@@ -369,6 +419,7 @@ class ImportPage(Page):
         self.table = _table(ctx, 'import', ['Нет в архиве', 'Размер', 'Изменён'], left=(0,), widths={1: 100, 2: 150},
                             fixed=(1, 2), stretch=0)
         install_path_menu(self.table, lambda ix: [(0, 'Файл', _cell(self.table, ix.row(), 0))])
+        self.sorter = HeaderSort(self.table, lambda *_: self._fill())
         self.root.addWidget(self.table, 1)
         self.dest = PathPicker('Куда скопировать', 'Папка в архиве для новых снимков')
         self.layout_box = QComboBox()
@@ -395,8 +446,15 @@ class ImportPage(Page):
                              f"Нет в архиве: {count(len(r.missing), 'файл', 'файла', 'файлов')}."
                              + (f" Не удалось прочитать: {len(r.errors)}." if r.errors else '')
                              + (' Карту можно очищать.' if not r.missing and not r.errors else ''))
-        _fill(self.table, [(m['path'], human(m['size']), date_of(m['mtime_ns'])) for m in r.missing])
+        self._fill()
         self.copy_btn.setEnabled(bool(r.missing))
+
+    def _fill(self):
+        if self.result is None:
+            return
+        missing = self.sorter.sort(self.result.missing, {0: lambda m: m['path'], 1: lambda m: m['size'],
+                                                         2: lambda m: m['mtime_ns']})
+        _fill(self.table, [(m['path'], human(m['size']), date_of(m['mtime_ns'])) for m in missing])
 
     def copy(self):
         if not self.result or not self.result.missing:
@@ -437,6 +495,7 @@ class JournalPage(Page):
         self.batches.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.batches.setMaximumHeight(240)
         self.batches.itemSelectionChanged.connect(self.show_batch)
+        self.batches_sort = HeaderSort(self.batches, lambda *_: self._fill_batches(self._current()))
         self.root.addWidget(self.batches)
         self.undo_btn = button('Вернуть файлы этой операции', self.undo, 'Primary')
         self.quarantine_btn = button('Открыть папку карантина', self.open_quarantine)
@@ -451,6 +510,8 @@ class JournalPage(Page):
         install_path_menu(self.entries, lambda ix: [(1, 'Файл', _cell(self.entries, ix.row(), 1))] + (
             [] if self._redate() else [(2, 'Куда', _cell(self.entries, ix.row(), 2)),
                                        (3, 'Оставлен', _cell(self.entries, ix.row(), 3))]))
+        self.entry_rows = []
+        self.entries_sort = HeaderSort(self.entries, lambda *_: self._fill_entries())
         self.root.addWidget(self.entries, 1)
         self.busy_widgets += [self.undo_btn]
         self.rows = []
@@ -466,10 +527,22 @@ class JournalPage(Page):
         if legacy:
             self.rows.append({'batch': None, 'action': 'trash', 'started': 'до версии 3', 'files': legacy,
                               'moved': None, 'restored': None, 'failed': None})
+        self._fill_batches(self.rows[0] if self.rows else None)    # the newest operation is selected
+
+    BATCH_KEYS = {0: lambda r: r['started'] if r['batch'] else '', 1: lambda r: JournalPage._action_title(r['action']),
+                  2: lambda r: r['files'], 3: lambda r: r['moved'], 4: lambda r: r['restored'],
+                  5: lambda r: r['failed']}
+
+    def _fill_batches(self, select=None):
+        """Operations in the order of the clicked column title; `select` stays selected."""
+        self.rows = self.batches_sort.sort(self.rows, self.BATCH_KEYS)
+        self.batches.blockSignals(True)
         _fill(self.batches, [((r['started'] or '')[:16].replace('T', ' '), self._action_title(r['action']),
                               r['files'], r['moved'], r['restored'], r['failed']) for r in self.rows])
+        self.batches.blockSignals(False)
+        row = next((i for i, r in enumerate(self.rows) if select is not None and r['batch'] == select['batch']), 0)
         if self.rows:
-            self.batches.selectRow(0)
+            self.batches.selectRow(row)
         else:
             self.entries.setRowCount(0)
         self.show_batch()
@@ -496,21 +569,28 @@ class JournalPage(Page):
         self.undo_btn.setEnabled(bool(b and b['batch'] and b['action'] in ('quarantine', 'hardlink', queries.REDATE)
                                       and b['moved']) and not self.ctx.busy)
         self.entries.setHorizontalHeaderLabels(self.REDATE_HEADERS if redate else self.ENTRY_HEADERS)
+        self.entries_sort.titles()                   # the titles were just replaced: the arrow goes back on
         if not b:
             return
         if redate:
             with self.ctx.db_connect() as con:
                 rows = con.execute('SELECT * FROM date_log WHERE batch=? ORDER BY id', (b['batch'],)).fetchall()
-            _fill(self.entries, [(STATUS.get(r['status'], r['status']), r['path'], *queries.redate_texts(r),
-                                  r['message'] or '') for r in rows])
-            return
-        with self.ctx.db_connect() as con:
-            if b['batch']:
-                rows = con.execute('SELECT * FROM deletion_log WHERE batch=? ORDER BY id', (b['batch'],)).fetchall()
-            else:
-                rows = con.execute('SELECT * FROM deletion_log WHERE batch IS NULL ORDER BY id DESC LIMIT 5000').fetchall()
-        _fill(self.entries, [(STATUS.get(r['status'], r['status']), r['path'], r['dest'] or '', r['keep_path'],
-                              r['message'] or '') for r in rows])
+            self.entry_rows = [(STATUS.get(r['status'], r['status']), r['path'] or '', *queries.redate_texts(r),
+                                r['message'] or '') for r in rows]
+        else:
+            with self.ctx.db_connect() as con:
+                if b['batch']:
+                    rows = con.execute('SELECT * FROM deletion_log WHERE batch=? ORDER BY id', (b['batch'],)).fetchall()
+                else:
+                    rows = con.execute('SELECT * FROM deletion_log WHERE batch IS NULL ORDER BY id DESC LIMIT 5000'
+                                       ).fetchall()
+            self.entry_rows = [(STATUS.get(r['status'], r['status']), r['path'] or '', r['dest'] or '',
+                                r['keep_path'] or '', r['message'] or '') for r in rows]
+        self._fill_entries()
+
+    def _fill_entries(self):
+        self.entry_rows = self.entries_sort.sort(self.entry_rows, {c: (lambda r, c=c: r[c]) for c in range(5)})
+        _fill(self.entries, self.entry_rows)
 
     def busy_changed(self, busy):
         self.show_batch()

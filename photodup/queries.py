@@ -16,12 +16,15 @@ def summary(con, sid):
         FROM (SELECT g.size, COUNT(*) AS copies {_ACTIVE_GROUPS})''', (sid, sid, sid)).fetchone()
 
 
-GROUP_ORDERS = {
-    'waste': '(COUNT(*)-1)*g.size DESC, g.id',
-    'copies': 'COUNT(*) DESC, (COUNT(*)-1)*g.size DESC, g.id',
-    'name': "pd_name(reference) COLLATE NOCASE, reference COLLATE NOCASE, g.id",
-    'folder': "pd_folder(reference) COLLATE NOCASE, pd_name(reference) COLLATE NOCASE, g.id",
+# {D} is the direction: each order has a natural one (GROUP_DESCENDING), a click on a column title reverses it.
+_GROUP_ORDER_SQL = {
+    'waste': '(COUNT(*)-1)*g.size {D}, g.id',
+    'copies': 'COUNT(*) {D}, (COUNT(*)-1)*g.size DESC, g.id',
+    'name': "pd_name(reference) COLLATE NOCASE {D}, reference COLLATE NOCASE {D}, g.id",
+    'folder': "pd_folder(reference) COLLATE NOCASE {D}, pd_name(reference) COLLATE NOCASE {D}, g.id",
 }
+GROUP_DESCENDING = {'waste': True, 'copies': True, 'name': False, 'folder': False}
+GROUP_ORDERS = {k: v.format(D='DESC' if GROUP_DESCENDING[k] else 'ASC') for k, v in _GROUP_ORDER_SQL.items()}
 GROUP_KINDS = ('all', 'photo', 'raw', 'video')
 
 
@@ -39,12 +42,16 @@ def _register(con):
     con.create_function('pd_kind', 1, file_kind, deterministic=True)
 
 
-def group_rows(con, sid, limit=-1, offset=0, pattern=None, order='waste', kind='all'):
+def group_rows(con, sid, limit=-1, offset=0, pattern=None, order='waste', kind='all', descending=None):
     """Active groups. pattern: substring that any member path must contain.
 
     order: 'waste' (biggest waste first), 'copies', 'name' or 'folder' of the kept file.
+    descending: True/False reverses or keeps the order; None uses its natural direction.
     kind: 'all', 'photo', 'raw' or 'video', judged by the kept file's extension.
     """
+    order = order if order in _GROUP_ORDER_SQL else 'waste'
+    if descending is None:
+        descending = GROUP_DESCENDING[order]
     # SQLite applies LIMIT/OFFSET after ordering, so the UI never materializes all groups.
     _register(con)
     like = None
@@ -55,7 +62,7 @@ def group_rows(con, sid, limit=-1, offset=0, pattern=None, order='waste', kind='
         MIN(CASE WHEN m.is_reference=1 THEN f.path END) AS reference {_ACTIVE_GROUPS}
         AND (? IS NULL OR SUM(f.path LIKE ? ESCAPE '\\')>0)
         AND (? IS NULL OR pd_kind(MIN(CASE WHEN m.is_reference=1 THEN f.path END))=?)
-        ORDER BY {GROUP_ORDERS.get(order, GROUP_ORDERS['waste'])} LIMIT ? OFFSET ?''',
+        ORDER BY {_GROUP_ORDER_SQL[order].format(D='DESC' if descending else 'ASC')} LIMIT ? OFFSET ?''',
                        (sid, like, like, kind, kind, limit, offset))
 
 

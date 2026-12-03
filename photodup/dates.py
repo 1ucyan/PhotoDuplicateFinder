@@ -24,7 +24,8 @@ from datetime import datetime, timedelta, timezone
 from .db import connect, exclusive_operation, now
 from .fsutil import PHOTO_EXT, VIDEO_EXT, Cancelled, extension, file_id, iter_files, make_stop, signature
 
-SOURCES = {'exif': 'EXIF', 'video': 'Видео', 'name': 'Имя файла', 'name_date': 'Имя файла (только дата)'}
+SOURCES = {'exif': 'EXIF', 'video': 'Видео', 'name': 'Имя файла', 'name_date': 'Имя файла (только дата)',
+           'manual': 'Задана вручную'}
 TOLERANCE_NS = 2 * 10 ** 9          # FAT keeps modification time to 2 s; closer than this counts as equal
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _QT_EPOCH = datetime(1904, 1, 1, tzinfo=timezone.utc)
@@ -278,6 +279,27 @@ def video_taken(path):
     return apple or created
 
 
+def video_duration(path):
+    """Length of a MOV/MP4/M4V in seconds from its movie header (mvhd), or None."""
+    with open(path, 'rb') as f:
+        moov = _moov(f)
+    if not moov:
+        return None
+    for kind, a, b in _boxes(moov, 8):
+        if kind != b'mvhd':
+            continue
+        if moov[a] == 1 and b - a >= 32:
+            scale, length = struct.unpack('>IQ', moov[a + 20:a + 32])
+            unknown = 0xFFFFFFFFFFFFFFFF
+        elif b - a >= 20:
+            scale, length = struct.unpack('>II', moov[a + 12:a + 20])
+            unknown = 0xFFFFFFFF
+        else:
+            return None
+        return length / scale if scale and length != unknown else None
+    return None
+
+
 def _apple_creationdate(data, a, b):
     """com.apple.quicktime.creationdate from a QuickTime meta box (keys + ilst)."""
     keys, items = [], {}
@@ -439,18 +461,22 @@ class DateCheck:
         return out
 
 
+def row_state(target, created, modified):
+    """'nodate' without a shooting date, 'same' when the file dates already match it, else 'differs'."""
+    if target is None:
+        return 'nodate'
+    if same_time(modified, target) and (created is None or same_time(created, target)):
+        return 'same'
+    return 'differs'
+
+
 def _row(path, st, taken, shift_hours):
     created, modified = created_ns(st), st.st_mtime_ns
     try:
         target = to_ns(taken.when, shift_hours) if taken else None
     except (OSError, OverflowError, ValueError):     # a date the system clock cannot express
         taken, target = None, None
-    if target is None:
-        state = 'nodate'
-    elif same_time(modified, target) and (created is None or same_time(created, target)):
-        state = 'same'
-    else:
-        state = 'differs'
+    state = row_state(target, created, modified)
     return {'path': path, 'size': st.st_size, 'mtime_ns': modified, 'created_ns': created,
             'ino': file_id(st.st_ino), 'source': taken.source if taken else None,
             'taken': (taken.when + timedelta(hours=shift_hours)).strftime('%Y-%m-%d %H:%M:%S') if taken else '',
