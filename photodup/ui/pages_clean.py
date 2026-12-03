@@ -256,10 +256,21 @@ class FoldersPage(Page):
             values = (o.folder, o.other, f'{o.percent:.0f} %', f'{o.shared} из {o.total}', human(o.bytes))
             for j, v in enumerate(values):
                 item = QTableWidgetItem(v)
-                if j < 2:
+                if j == 0:
                     item.setToolTip(v)
+                elif j == 1:
+                    item.setToolTip(self._copies_tip(o))
                 self.table.setItem(i, j, item)
         self._selection()
+
+    @staticmethod
+    def _copies_tip(o):
+        """Full path of the copy folder and some of the copies, so it is plain where they lie."""
+        lines = [o.other, '', 'Копии в этой папке (без подпапок), например:']
+        lines += [f'  {os.path.basename(p)}' for p in o.examples]
+        if o.shared > len(o.examples):
+            lines.append('  …')
+        return '\n'.join(lines)
 
     def _selected(self):
         return [self.rows[i] for i in sorted({ix.row() for ix in self.table.selectionModel().selectedRows()})]

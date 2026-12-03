@@ -382,6 +382,7 @@ class JournalPage(Page):
 
 class SettingsPage(Page):
     key, nav_title = 'settings', 'Настройки'
+    scrollable = True
 
     def __init__(self, ctx, loader, nav):
         super().__init__(ctx, loader, nav)

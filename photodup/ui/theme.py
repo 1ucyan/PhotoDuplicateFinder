@@ -92,6 +92,7 @@ QProgressBar::chunk { background: $accent; border-radius: 3px; }
 QFrame#TaskBar { background: $surface; border-top: 1px solid $line; }
 
 QScrollArea { border: none; background: transparent; }
+QWidget#PageBody { background: transparent; }
 QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
 QScrollBar::handle:vertical { background: $line; border-radius: 4px; min-height: 30px; }
 QScrollBar::handle:vertical:hover { background: $muted; }

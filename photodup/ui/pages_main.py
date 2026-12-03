@@ -3,7 +3,7 @@ import os
 
 from PySide6.QtCore import QAbstractTableModel, QByteArray, QModelIndex, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QLineEdit, QMenu,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFrame, QLineEdit, QMenu, QScrollArea,
                                QSizePolicy, QSplitter, QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout,
                                QWidget)
 
@@ -18,11 +18,27 @@ ACTION_ITEMS = list(actions.ACTIONS.items())
 class Page(QWidget):
     key = ''
     nav_title = ''
+    # A page made only of fields (no table that can give up height) scrolls when the window is low,
+    # instead of squeezing its rows into each other: the window's minimum size overrides the layout's.
+    scrollable = False
 
     def __init__(self, ctx, loader, nav):
         super().__init__()
         self.ctx, self.loader, self.nav = ctx, loader, nav
-        self.root = QVBoxLayout(self)
+        host = self
+        if self.scrollable:
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(0, 0, 0, 0)
+            scroll = QScrollArea()
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)   # long text wraps
+            scroll.viewport().setAutoFillBackground(False)
+            host = QWidget()
+            host.setObjectName('PageBody')
+            scroll.setWidget(host)
+            outer.addWidget(scroll)
+        self.root = QVBoxLayout(host)
         self.root.setContentsMargins(32, 28, 32, 20)
         self.root.setSpacing(16)
         self.busy_widgets = []

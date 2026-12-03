@@ -253,6 +253,21 @@ class FolderAndImportTests(Base):
             o = {(Path(x.folder).name, Path(x.other).name): x for x in folder_overlaps(con, sid)}
         self.assertEqual(o[('Backup', 'Photos')].percent, 100.0)
         self.assertNotIn(('Photos', 'Backup'), o)                 # each pair of folders once
+        examples = o[('Backup', 'Photos')].examples               # tooltip: the copies, full paths
+        self.assertEqual([Path(p).parent.name for p in examples], ['Photos'] * 3)
+
+    def test_folder_overlap_names_the_copy_folder_itself(self):
+        # Copies in two subfolders of S, none in S itself: S must never show up as «Её копии лежат в».
+        for name in ('S/A', 'S/A — копия', 'S/A — копия (2)'):
+            for i in range(2):
+                self.write(f'{name}/{i}.jpg', f'p{i}'.encode())
+        sid = self.scan()
+        with db.connect(self.db) as con:
+            rows = folder_overlaps(con, sid)
+        s = str(self.root / 'S')
+        self.assertEqual(len(rows), 3)                            # A–копия, A–копия (2), копия–копия (2)
+        self.assertNotIn(s, {r.other for r in rows} | {r.folder for r in rows})
+        self.assertEqual(len({frozenset((r.folder, r.other)) for r in rows}), 3)
 
     def test_remove_folder_keeps_files_without_copies(self):
         for i in range(3):
