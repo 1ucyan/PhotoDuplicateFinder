@@ -151,6 +151,7 @@ def _raw_preview(path, box):
             facts = _facts(exif, sub.get(0xA002), sub.get(0xA003), orientation)
     except Exception:
         pass
+    orientation = raw_orientation(path) or orientation
     data = embedded_jpeg(path)
     if data is None:
         return None, facts
@@ -227,6 +228,27 @@ def _tiff_previews(f, size):
         if len(nxt) == 4:
             queue.append(struct.unpack(e + 'I', nxt)[0])
     return found
+
+
+def raw_orientation(path):
+    """EXIF orientation (1-8) from the first IFD of a TIFF-based RAW, or None."""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(8)
+            e = {b'II': '<', b'MM': '>'}.get(head[:2])
+            if e is None or len(head) < 8:
+                return None
+            f.seek(struct.unpack(e + 'I', head[4:8])[0])
+            n = struct.unpack(e + 'H', f.read(2))[0]
+            entries = f.read(12 * min(n, 1000))
+            for k in range(len(entries) // 12):
+                tag, typ = struct.unpack(e + 'HH', entries[12 * k:12 * k + 4])
+                if tag == 0x112 and typ == 3:
+                    value = struct.unpack(e + 'H', entries[12 * k + 8:12 * k + 10])[0]
+                    return value if 1 <= value <= 8 else None
+    except (OSError, struct.error):
+        return None
+    return None
 
 
 def _jpeg_decodable(head):
