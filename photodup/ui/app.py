@@ -324,7 +324,9 @@ def _smoke_steps(app, errors):
     from . import theme
     from .. import scan as scanmod
     with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp) / 'photos'
+        # resolve(): on the build server the temp folder has a short 8.3 name (RUNNER~1), while the
+        # program stores full paths; comparisons below must use the same spelling.
+        root = Path(tmp).resolve() / 'photos'
         for sub in ('Archive', 'Backup'):
             (root / sub).mkdir(parents=True)
         try:
@@ -449,7 +451,9 @@ def _smoke_steps(app, errors):
                 errors.append('"Удалить копию папки" is not above its column')
             backup = str(root / 'Backup')
             pick = [i for i, o in enumerate(folders.rows) if o.folder == backup]
-            if pick:
+            if not pick:
+                errors.append(f'no folder pair for {backup}: {[o.folder for o in folders.rows]}')
+            else:
                 folders.table.clearSelection()
                 folders.table.selectRow(pick[0])
                 folders.action.setCurrentIndex(folders.action.findData('quarantine'))
