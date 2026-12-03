@@ -207,7 +207,8 @@ class ImportPage(Page):
         self.root.addWidget(box)
         self.summary = label('', 'Lead', wrap=True)
         self.root.addWidget(self.summary)
-        self.table = _table(ctx, 'import', ['Нет в архиве', 'Размер', 'Изменён'], left=(0,), widths={1: 100, 2: 150})
+        self.table = _table(ctx, 'import', ['Нет в архиве', 'Размер', 'Изменён'], left=(0,), widths={1: 100, 2: 150},
+                            fixed=(1, 2), stretch=0)
         install_path_menu(self.table, lambda ix: [(0, 'Файл', _cell(self.table, ix.row(), 0))])
         self.root.addWidget(self.table, 1)
         self.dest = PathPicker('Куда скопировать', 'Папка в архиве для новых снимков')

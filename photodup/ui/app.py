@@ -450,7 +450,8 @@ def _smoke_steps(app, errors):
         journal = window.nav('journal')
         for key, view, keep in (('groups', groups.table, (0, 1)), ('plan', window.nav('plan').tree, (2,)),
                                 ('folders', window.nav('folders').table, (2, 3, 4)),
-                                ('journal', journal.batches, (0, 2, 3, 4, 5)), ('journal', journal.entries, (0, 4))):
+                                ('journal', journal.batches, (0, 2, 3, 4, 5)), ('journal', journal.entries, (0, 4)),
+                                ('import', window.nav('import').table, (1, 2))):
             window.nav(key)
             pump(80)
             h = view.horizontalHeader() if hasattr(view, 'horizontalHeader') else view.header()
@@ -475,6 +476,13 @@ def _smoke_steps(app, errors):
             window.resize(window.width() - 120, window.height())
             pump(80)
             fits('after a narrower window')
+        # «Если папки не решили»: the list is exactly as tall as its rows, nothing empty under the last
+        window.nav('plan')
+        pump(80)
+        crit = window.nav('plan').criteria
+        rows = sum(crit.sizeHintForRow(i) for i in range(crit.count()))
+        if crit.count() == 0 or rows <= 0 or not (rows <= crit.viewport().height() <= rows + 6):
+            errors.append(f'criteria list: rows {rows} px, list area {crit.viewport().height()} px')
         window.nav('groups')
         pump(50)
         # corner icons are drawn

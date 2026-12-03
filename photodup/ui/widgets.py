@@ -639,6 +639,35 @@ class _FirstFill(QObject):
         return False
 
 
+class _ContentHeight(QObject):
+    """A short list exactly as tall as its rows: no empty lines under the last one, no scroll bar.
+
+    Recomputed when the list is shown and when the theme or the font size changes row heights.
+    """
+
+    def __init__(self, view):
+        super().__init__(view)
+        self.view = view
+        view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        view.installEventFilter(self)
+        self.fit()
+
+    def fit(self):
+        v = self.view
+        rows = sum(max(0, v.sizeHintForRow(i)) for i in range(v.count()))
+        v.setFixedHeight(rows + 2 * v.frameWidth() + 2)
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Type.Show, QEvent.Type.Polish, QEvent.Type.StyleChange, QEvent.Type.FontChange):
+            QTimer.singleShot(0, self.fit)                   # after the new style has set the row heights
+        return False
+
+
+def fit_list_height(view):
+    """Make a QListWidget with a fixed set of rows exactly as tall as they are."""
+    return _ContentHeight(view)
+
+
 class _Fit(QObject):
     """Keeps a table exactly as wide as its area, with every column edge draggable.
 

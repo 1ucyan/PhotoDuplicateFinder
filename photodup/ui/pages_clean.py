@@ -13,7 +13,7 @@ from ..plan import CRITERIA, Rules, build_plan, plan_items
 from . import theme
 from .pages_main import Page, action_combo, result_text
 from .widgets import (ColumnBar, FolderList, button, confirm_removal, count, error, hrow, human, info,
-                      install_path_menu, label, panel, reveal, setup_columns)
+                      fit_list_height, install_path_menu, label, panel, reveal, setup_columns)
 
 SHOW_GROUPS = 1500
 
@@ -42,7 +42,6 @@ class PlanPage(Page):
         lay.addWidget(label('Перетащите, чтобы поменять порядок; снимите флажок, чтобы не учитывать.', 'Hint', wrap=True))
         self.criteria = QListWidget()
         self.criteria.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
-        self.criteria.setFixedHeight(170)
         order = rules.prefer + [c for c in CRITERIA if c not in rules.prefer]
         for key in order:
             item = QListWidgetItem(CRITERIA[key])
@@ -50,6 +49,7 @@ class PlanPage(Page):
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsDragEnabled)
             item.setCheckState(Qt.CheckState.Checked if key in rules.prefer else Qt.CheckState.Unchecked)
             self.criteria.addItem(item)
+        fit_list_height(self.criteria)            # no empty lines under the last rule
         lay.addWidget(self.criteria)
         lay.addWidget(label('Что делать с копиями', 'H2'))
         self.action = action_combo(ctx)
