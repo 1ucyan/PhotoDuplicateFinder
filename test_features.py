@@ -828,7 +828,7 @@ class DateChangeTests(Base):
         self.write('Chat/IMG-20200101-WA0001.jpg', b'\xff\xd8no exif\xff\xd9')
         self.write('Chat/unknown.jpg', b'\xff\xd8no exif either\xff\xd9')
         target = 1623752430 * 10 ** 9
-        os.utime(self.root / 'Trip' / 'b.jpg', ns=(target, target))       # already right
+        dates.set_times(str(self.root / 'Trip' / 'b.jpg'), target, target)  # already right (on Windows: both dates)
         sid = self.scan()
         r = dates.check_dates([self.root])
         by_name = {Path(x['path']).name: x for x in r.rows}
