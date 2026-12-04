@@ -1,8 +1,5 @@
-# Builds the Windows program on GitHub's servers.
-# Works with either repository layout:
-#   - the project files themselves (app.py at the top of the repository), or
-#   - just the source archive PhotoDuplicateFinder*.zip (handy when uploading from a phone).
-# Triggers: every push, a tag like v3.0.1 (also publishes a release), or "Run workflow" on the Actions tab.
+# Builds the Windows program: tests, interface self-test, the folder and single-file exe, and checks
+# of the built files. A tag like v3.0.1 also publishes a release with the program.
 name: Build Windows exe
 
 on:
@@ -19,31 +16,13 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      SRC: .
     defaults:
       run:
         shell: pwsh
     steps:
       - uses: actions/checkout@v5
-
-      - name: Find the sources
-        run: |
-          if (Test-Path app.py) {
-            $src = '.'
-            if (Get-ChildItem -File -Filter 'PhotoDuplicateFinder*.zip') {
-              Write-Output '::warning::The repository holds both the project files and a source zip. The files are built; the zip is ignored. Delete the zip, or delete the files to build from the zip.'
-            }
-          }
-          else {
-            $zip = Get-ChildItem -File -Filter 'PhotoDuplicateFinder*.zip' | Sort-Object LastWriteTime | Select-Object -Last 1
-            if (-not $zip) { Write-Error 'Neither app.py nor PhotoDuplicateFinder*.zip found in the repository'; exit 1 }
-            Write-Host "Unpacking $($zip.Name)"
-            Expand-Archive $zip.FullName -DestinationPath _src -Force
-            $app = Get-ChildItem _src -Recurse -File -Filter app.py | Select-Object -First 1
-            if (-not $app) { Write-Error "app.py not found inside $($zip.Name)"; exit 1 }
-            $src = Resolve-Path -Relative $app.DirectoryName
-          }
-          "SRC=$src" >> $env:GITHUB_ENV
-          Write-Host "Sources: $src"
 
       - uses: actions/setup-python@v6
         with:
@@ -164,4 +143,4 @@ jobs:
         working-directory: ${{ env.SRC }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" dist\PhotoDuplicateFinder-win64.zip dist\PhotoDuplicateFinder-win64-onefile.exe dist\photodup-cli-win64-onefile.exe --title "${{ github.ref_name }}" --generate-notes
+        run: gh release create "${{ github.ref_name }}" dist\PhotoDuplicateFinder-win64.zip dist\PhotoDuplicateFinder-win64-onefile.exe dist\photodup-cli-win64-onefile.exe --title "Photo Duplicate Finder ${{ github.ref_name }}" --notes-file "${{ github.workspace }}\.github\release-notes.md"
