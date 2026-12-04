@@ -959,3 +959,22 @@ class DateChangeTests(Base):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class BatchOrderTests(unittest.TestCase):
+    def test_batches_started_in_one_second_keep_their_order(self):
+        """The journal lists operations of one second by id: a later id must sort after an earlier one."""
+        from unittest import mock
+        from datetime import datetime as real
+        from photodup import actions
+
+        class Clock(real):
+            ticks = iter([real(2026, 12, 4, 7, 6, 2, 1000), real(2026, 12, 4, 7, 6, 2, 999000)])
+
+            @classmethod
+            def now(cls, tz=None):
+                return next(cls.ticks)
+        with mock.patch.object(actions, 'datetime', Clock):
+            first, second = actions.new_batch(), actions.new_batch()
+        self.assertTrue(first.startswith('2026-12-04_070602_001'))
+        self.assertLess(first, second)

@@ -28,7 +28,10 @@ def _noop(*_):
 
 
 def new_batch():
-    return datetime.now().strftime('%Y-%m-%d_%H%M%S_') + secrets.token_hex(2)
+    """An operation's id. The milliseconds come first, then a random part: the journal orders operations
+    started in the same second by this id, so the later one is listed first."""
+    now = datetime.now()
+    return now.strftime('%Y-%m-%d_%H%M%S_') + f'{now.microsecond // 1000:03d}' + secrets.token_hex(1)
 
 
 def require_latest(con, sid):
