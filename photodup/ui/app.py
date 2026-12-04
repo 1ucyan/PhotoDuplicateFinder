@@ -474,6 +474,17 @@ def _smoke_steps(app, errors, shown):
         heights = {w.height() for w in buttons}
         if heights != {groups.search.height()}:
             errors.append(f'duplicates buttons {heights} px high, search field {groups.search.height()} px')
+        # every button looks the same: an enabled one is filled with the accent colour, as on «Папки»
+        from PySide6.QtGui import QPalette
+        accent = QApplication.palette().color(QPalette.ColorRole.Highlight).name()     # theme.apply sets it
+        enabled = [b for b in buttons[:3] if b.isEnabled()]
+        if not enabled:
+            errors.append('no enabled button on «Дубликаты» to check the fill')
+        for b in enabled:
+            img = b.grab().toImage()
+            got = img.pixelColor(img.width() // 12, img.height() // 2).name()
+            if got != accent:
+                errors.append(f'button «{b.text()}» filled with {got}, accent is {accent}')
         size = window.size()
         for width in (window.minimumWidth(), size.width() + 200):
             window.resize(width, size.height())

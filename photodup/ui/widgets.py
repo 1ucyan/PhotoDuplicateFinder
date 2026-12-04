@@ -274,14 +274,14 @@ class MessageDialog(QDialog):
         row.addStretch(1)
         if yes:
             cancel = button('Отмена', self.reject)
-            ok = button(yes, self.accept, 'Danger' if danger else 'Primary')
+            ok = button(yes, self.accept)
             row.addWidget(cancel)
             row.addWidget(ok)
             # A destructive question defaults to Cancel: Enter alone must not remove files.
             (cancel if danger else ok).setDefault(True)
             (cancel if danger else ok).setFocus()
         else:
-            ok = button('OK', self.accept, 'Primary')
+            ok = button('OK', self.accept)
             row.addWidget(ok)
             ok.setDefault(True)
             ok.setFocus()

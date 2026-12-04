@@ -23,6 +23,7 @@ import os, sys
 sys.path.insert(0, os.path.join(SPECPATH, 'tools'))
 from pyi_trim import trim  # drops unused Qt pieces, see tools/pyi_trim.py
 from x265_stub import stub_x265  # HEIC encoder -> 1 KB stub, see tools/x265_stub.py
+from version_info import version_info  # description, version, author: tools/version_info.py
 
 gui = Analysis(['app.py'], pathex=['.'], hiddenimports=HIDDEN, excludes=EXCLUDES)
 cli = Analysis(['cli.py'], pathex=['.'], hiddenimports=HIDDEN, excludes=EXCLUDES + ['PySide6'])
@@ -32,6 +33,6 @@ gui.binaries = stub_x265(gui.binaries, STUB_DIR)
 cli.binaries = stub_x265(cli.binaries, STUB_DIR)
 
 EXE(PYZ(gui.pure), gui.scripts, gui.binaries, gui.datas, [], name='PhotoDuplicateFinder',
-    console=False, icon=ICON, upx=False, strip=False)
+    version=version_info('PhotoDuplicateFinder'), console=False, icon=ICON, upx=False, strip=False)
 EXE(PYZ(cli.pure), cli.scripts, cli.binaries, cli.datas, [], name='photodup-cli',
-    console=True, icon=ICON, upx=False, strip=False)
+    version=version_info('photodup-cli'), console=True, icon=ICON, upx=False, strip=False)

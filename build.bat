@@ -83,6 +83,8 @@ start "" /wait dist\PhotoDuplicateFinder\PhotoDuplicateFinder.exe --smoke
 if errorlevel 1 goto smokefail
 dist\PhotoDuplicateFinder\photodup-cli.exe --help >nul
 if errorlevel 1 goto fail
+"%PY%" tools\version_info.py dist\PhotoDuplicateFinder\PhotoDuplicateFinder.exe dist\PhotoDuplicateFinder\photodup-cli.exe
+if errorlevel 1 goto fail
 
 echo === Building the single-file exe ===
 "%PY%" -m PyInstaller --noconfirm --clean --distpath dist-onefile photodup-onefile.spec

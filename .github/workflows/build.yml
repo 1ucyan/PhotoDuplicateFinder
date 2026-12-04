@@ -87,6 +87,8 @@ jobs:
           if ($p.ExitCode -ne 0) { Write-Error "Self-test of the built exe failed ($($p.ExitCode)), see the logs artifact"; exit 1 }
           dist\PhotoDuplicateFinder\photodup-cli.exe --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          python tools\version_info.py dist\PhotoDuplicateFinder\PhotoDuplicateFinder.exe dist\PhotoDuplicateFinder\photodup-cli.exe
+          if ($LASTEXITCODE -ne 0) { Write-Error 'Version information of the exe is wrong'; exit 1 }
 
       - name: Build single-file exe
         working-directory: ${{ env.SRC }}
@@ -100,6 +102,8 @@ jobs:
           if ($p.ExitCode -ne 0) { Write-Error "Self-test of the single-file exe failed ($($p.ExitCode)), see the logs artifact"; exit 1 }
           dist-onefile\photodup-cli.exe --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          python tools\version_info.py dist-onefile\PhotoDuplicateFinder.exe dist-onefile\photodup-cli.exe
+          if ($LASTEXITCODE -ne 0) { Write-Error 'Version information of the exe is wrong'; exit 1 }
 
       - name: Pack
         working-directory: ${{ env.SRC }}

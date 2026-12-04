@@ -67,16 +67,11 @@ QLabel#RemoveBadge { background: $danger; color: $surface; border-radius: 4px; p
 QLabel#CardName { font-weight: 600; }
 QLabel#CardMeta { color: $muted; font-size: 9pt; }
 
-QPushButton { background: $surface; border: 1px solid $line; border-radius: 7px; padding: 6px 14px; min-height: 18px; }
+/* Every button looks the same: filled with the accent while it can be pressed, grey while it cannot. */
+QPushButton { background: $accent; color: $on_accent; border: 1px solid $accent; border-radius: 7px;
+    font-weight: 600; padding: 7px 18px; min-height: 18px; }
 QPushButton:hover { border-color: $muted; }
-QPushButton:focus { border: 1px solid $accent; }
-QPushButton:disabled { color: $muted; background: $bg; border-color: $line; }
-QPushButton#Primary { background: $accent; color: $on_accent; border: 1px solid $accent; font-weight: 600; padding: 7px 18px; }
-QPushButton#Primary:disabled { background: $line; color: $muted; border-color: $line; }
-QPushButton#Danger { color: $danger; border-color: $danger; font-weight: 600; }
-QPushButton#Danger:disabled { color: $muted; border-color: $line; }
-QPushButton#Link { border: none; background: transparent; color: $accent; padding: 4px 2px; }
-QPushButton#Link:hover { text-decoration: underline; }
+QPushButton:disabled { background: $line; color: $muted; border-color: $line; }
 
 QLineEdit, QComboBox, QAbstractSpinBox { background: $surface; border: 1px solid $line; border-radius: 7px; padding: 5px 8px; min-height: 18px; }
 QLineEdit:focus, QComboBox:focus, QAbstractSpinBox:focus { border-color: $accent; }

@@ -92,7 +92,7 @@ class PlanPage(Page):
         lay.addWidget(label('Что делать с копиями', 'H2'))
         self.action = action_combo(ctx)
         lay.addWidget(self.action)
-        self.build_btn = button('Составить план', self.build, 'Primary')
+        self.build_btn = button('Составить план', self.build)
         lay.addWidget(hrow(self.build_btn, None))
         lay.addStretch(1)
         scroll = QScrollArea()
@@ -119,7 +119,7 @@ class PlanPage(Page):
         self.tree.itemDoubleClicked.connect(lambda item, col: item.toolTip(0) and reveal(item.toolTip(0)))
         self.sorter = HeaderSort(self.tree, lambda *_: self.plan and self.show_plan(self.plan))
         rl.addWidget(self.tree, 1)
-        self.apply_btn = button('Применить план', self.apply, 'Danger')
+        self.apply_btn = button('Применить план', self.apply)
         self.apply_btn.setEnabled(False)
         rl.addWidget(hrow(label('Двойной щелчок показывает файл в папке.', 'Hint'), None, self.apply_btn))
         split_lay.addWidget(right, 1)
@@ -264,10 +264,10 @@ class FoldersPage(Page):
         self.sorter = HeaderSort(self.table, lambda *_: self._fill(keep_selection=True))
 
         # Each button stands above the column whose folder it removes.
-        self.remove_folder_btn = button('Удалить папку', lambda: self.remove(copy=False), 'Primary')
+        self.remove_folder_btn = button('Удалить папку', lambda: self.remove(copy=False))
         self.remove_folder_btn.setToolTip('Убрать из папки первого столбца файлы, копии которых есть в папке '
                                           'второго столбца. Опустевшая папка удаляется.')
-        self.remove_copy_btn = button('Удалить копию папки', lambda: self.remove(copy=True), 'Primary')
+        self.remove_copy_btn = button('Удалить копию папки', lambda: self.remove(copy=True))
         self.remove_copy_btn.setToolTip('Убрать из папки второго столбца файлы, копии которых есть в папке '
                                         'первого столбца. Опустевшая папка удаляется.')
         self.action = action_combo(ctx)

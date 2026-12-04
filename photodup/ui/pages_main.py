@@ -120,7 +120,7 @@ class ScanPage(Page):
         lay.addWidget(self.min_hint)
         ctx.settings_changed.connect(self._min_hint)
         self._min_hint()
-        self.start = button('Найти дубликаты', self.run, 'Primary')
+        self.start = button('Найти дубликаты', self.run)
         lay.addWidget(hrow(self.start, None))
         self._no_stretch(box)
         self.root.addWidget(box)
@@ -132,7 +132,7 @@ class ScanPage(Page):
         self.metrics = label('', 'Muted', wrap=True)
         lay.addWidget(self.summary)
         lay.addWidget(self.metrics)
-        self.open_btn = button('Открыть дубликаты', lambda: nav('groups'), 'Link')
+        self.open_btn = button('Открыть дубликаты', lambda: nav('groups'))
         self.history = QComboBox()
         self.history.setMinimumWidth(300)
         self.history.activated.connect(self._pick_history)
@@ -471,7 +471,7 @@ class GroupsPage(Page):
         self.remove_all = button('Убрать все копии', lambda: self.remove(True),
                                  tip='Убрать все файлы группы, кроме оставляемого. Если слева выделено несколько '
                                      'групп — во всех выделенных группах.')
-        self.remove_marked = button('Убрать отмеченные', lambda: self.remove(False), 'Danger',
+        self.remove_marked = button('Убрать отмеченные', lambda: self.remove(False),
                                     tip='Убрать копии с красной рамкой (клавиша Delete).')
         self.marked_label = label('', 'Muted')
         self._same_width = same_width(self.remove_keeper, self.remove_all, self.remove_marked, self.action,

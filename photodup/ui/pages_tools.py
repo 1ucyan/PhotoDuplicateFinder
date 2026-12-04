@@ -67,7 +67,7 @@ class SimilarPage(Page):
         self.slider_text = label('', 'Muted')
         self.slider.valueChanged.connect(self._slider)
         self._slider(self.slider.value())
-        self.find_btn = button('Найти похожие', self.find, 'Primary')
+        self.find_btn = button('Найти похожие', self.find)
         self.root.addWidget(hrow(label('Насколько похожи'), self.slider, self.slider_text, None, self.find_btn))
         split = QSplitter(Qt.Orientation.Horizontal)
         self.list = QListWidget()
@@ -83,7 +83,7 @@ class SimilarPage(Page):
                                 'потом результаты берутся из кеша.')
         rl.addWidget(self.light, 1)
         self.action = action_combo(ctx, allow_hardlink=False)
-        self.remove_btn = button('Убрать отмеченные', self.remove, 'Danger')
+        self.remove_btn = button('Убрать отмеченные', self.remove)
         self.marked = label('', 'Muted')
         rl.addWidget(hrow(self.marked, None, self.action, self.remove_btn))
         split.addWidget(right)
@@ -220,7 +220,7 @@ class DatesPage(Page):
         self.shift.setMinimumWidth(130)
         self.shift.setToolTip('Сдвигает все найденные даты съёмки, например если часы камеры отставали или '
                               'снимки сделаны в другом часовом поясе. Применяется при следующей проверке.')
-        self.check_btn = button('Проверить', self.check, 'Primary')
+        self.check_btn = button('Проверить', self.check)
         lay.addWidget(self.video)
         lay.addWidget(self.names)
         lay.addWidget(hrow(label('Поправка времени', 'Muted'), self.shift, None, self.check_btn))
@@ -240,7 +240,7 @@ class DatesPage(Page):
         install_path_menu(self.table, lambda ix: [(0, 'Файл', self.shown[ix.row()]['path'])])
         self.sorter = HeaderSort(self.table, lambda *_: self._show_rows(), column=0)
         self.root.addWidget(self.table, 1)
-        self.apply_btn = button('Сменить даты', self.apply, 'Primary')
+        self.apply_btn = button('Сменить даты', self.apply)
         self.root.addWidget(hrow(label('Выделите строки, чтобы сменить даты только у них.', 'Muted'), None,
                                  self.apply_btn))
         # Any date and time, typed in or changed with the arrows, for the selected files.
@@ -252,7 +252,7 @@ class DatesPage(Page):
         self.manual.setDateTime(QDateTime(now.date(), QTime(now.time().hour(), now.time().minute())))
         self.manual.setToolTip('Дата и время, которые станут датой создания и датой изменения выделенных файлов. '
                                'Щёлкните на число и меняйте его стрелками или колесом мыши.')
-        self.manual_btn = button('Установить указанную дату и время', self.apply_manual, 'Primary')
+        self.manual_btn = button('Установить указанную дату и время', self.apply_manual)
         self.root.addWidget(hrow(label('Дата и время для выделенных файлов', 'Muted'), self.manual, None,
                                  self.manual_btn))
         self.busy_widgets += [self.check_btn]
@@ -411,7 +411,7 @@ class ImportPage(Page):
         lay.addWidget(self.archive)
         self.video = QCheckBox('Учитывать видео')
         self.video.setChecked(True)
-        self.check_btn = button('Проверить', self.check, 'Primary')
+        self.check_btn = button('Проверить', self.check)
         lay.addWidget(hrow(self.video, None, self.check_btn))
         self.root.addWidget(box)
         self.summary = label('', 'Lead', wrap=True)
@@ -425,7 +425,7 @@ class ImportPage(Page):
         self.layout_box = QComboBox()
         self.layout_box.addItem('Сохранить папки как на карте', 'keep')
         self.layout_box.addItem('Разложить по датам: год, месяц', 'date')
-        self.copy_btn = button('Скопировать недостающие', self.copy, 'Primary')
+        self.copy_btn = button('Скопировать недостающие', self.copy)
         self.copy_btn.setEnabled(False)
         self.root.addWidget(hrow(self.dest, self.layout_box, self.copy_btn, stretch_at=0))
         self.busy_widgets += [self.check_btn]
@@ -497,7 +497,7 @@ class JournalPage(Page):
         self.batches.itemSelectionChanged.connect(self.show_batch)
         self.batches_sort = HeaderSort(self.batches, lambda *_: self._fill_batches(self._current()))
         self.root.addWidget(self.batches)
-        self.undo_btn = button('Вернуть файлы этой операции', self.undo, 'Primary')
+        self.undo_btn = button('Вернуть файлы этой операции', self.undo)
         self.quarantine_btn = button('Открыть папку карантина', self.open_quarantine)
         self.export_btn = button('Экспорт в CSV')
         menu = QMenu(self.export_btn)
@@ -653,7 +653,7 @@ class SettingsPage(Page):
         super().__init__(ctx, loader, nav)
         self.header('Настройки')
         cfg = ctx.cfg
-        box, lay = panel(spacing=12)
+        box, lay = panel(spacing=6)        # settings sit close together
 
         self.theme = QComboBox()
         for key, title in (('system', 'Как в Windows'), ('light', 'Светлое'), ('dark', 'Тёмное')):
@@ -721,7 +721,7 @@ class SettingsPage(Page):
         lay.addWidget(self.no_confirm)
         self.root.addWidget(box)
 
-        box, lay = panel(spacing=10)
+        box, lay = panel(spacing=6)
         lay.addWidget(label('База данных', 'H2'))
         self.db_size = label('', 'Muted')
         lay.addWidget(self.db_size)
@@ -729,13 +729,13 @@ class SettingsPage(Page):
         lay.addWidget(hrow(self.compact_btn, button('Показать файл базы', lambda: reveal(str(ctx.db))), None))
         self.root.addWidget(box)
 
-        box, lay = panel(spacing=10)
+        box, lay = panel(spacing=6)
         lay.addWidget(label('Сброс настроек', 'H2'))
         lay.addWidget(label('Возвращает все настройки программы к первоначальным: оформление, размер шрифта, папки '
                             'поиска, флажки, правила пакетной очистки, действие с копиями, папку карантина, размер '
                             'окна и ширину столбцов. Результаты поисков, кеш, журнал операций и файлы в карантине '
                             'остаются. После сброса программа перезапустится.', 'Muted', wrap=True))
-        self.reset_btn = button('Сбросить настройки', self.reset_settings, 'Danger')
+        self.reset_btn = button('Сбросить настройки', self.reset_settings)
         lay.addWidget(hrow(self.reset_btn, None))
         self.root.addWidget(box)
         self.root.addStretch(1)
@@ -746,7 +746,7 @@ class SettingsPage(Page):
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(4)
+        lay.setSpacing(2)
         lay.addWidget(label(title, 'Muted'))
         widget.setMaximumWidth(560)
         lay.addWidget(widget)
