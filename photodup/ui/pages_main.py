@@ -1,17 +1,17 @@
 """Pages: scanning and per-group review."""
 import os
 
-from PySide6.QtCore import QAbstractTableModel, QByteArray, QModelIndex, Qt, QTimer
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFrame, QLineEdit, QMenu, QScrollArea,
-                               QSizePolicy, QSplitter, QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLineEdit, QMenu,
+                               QScrollArea, QSizePolicy, QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout,
                                QWidget)
 
 from .. import actions, queries
 from ..scan import scan
 from .widgets import (FolderList, HeaderSort, LightTable, PhotoCard, button, confirm_removal, copy_text, count,
-                      date_of, error, hrow, human, info, install_path_menu, label, open_file, panel, reveal,
-                      same_width, setup_columns)
+                      date_of, error, flow_row, hrow, human, info, install_path_menu, label, open_file, panel,
+                      reveal, same_width, setup_columns)
 
 ACTION_ITEMS = list(actions.ACTIONS.items())
 
@@ -403,8 +403,15 @@ class GroupsPage(Page):
         self.banner = label('', 'Banner', wrap=True)
         self.banner.hide()
         self.root.addWidget(self.banner)
-        split = QSplitter(Qt.Orientation.Horizontal)
+        # The list of groups is as wide as the rules column of «Пакетная очистка» (set_list_width, called
+        # by the main window) and does not follow the window: the previews take every change.
+        split = QWidget()
+        split_lay = QHBoxLayout(split)
+        split_lay.setContentsMargins(0, 0, 0, 0)
+        split_lay.setSpacing(0)
         left = QWidget()
+        left.setFixedWidth(380)
+        self.left = left
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 0, 0)
         ll.setSpacing(8)
@@ -448,13 +455,15 @@ class GroupsPage(Page):
         self.table.selectionModel().currentRowChanged.connect(lambda cur, prev: self.show_group())
         self.table.selectionModel().selectionChanged.connect(lambda *_: self._update_buttons())
         ll.addWidget(self.table, 1)
-        split.addWidget(left)
+        split_lay.addWidget(left)
 
         right = QWidget()
         rl = QVBoxLayout(right)
         rl.setContentsMargins(16, 0, 0, 0)
         rl.setSpacing(10)
-        # Buttons on top, above the previews; under them one line about the group.
+        # Buttons on top, above the previews; under them one line about the group. The buttons keep one
+        # size (as wide as the widest, as high as the search field) and one gap; a narrow window moves
+        # the last of them to a second line instead of drawing them over each other.
         self.action = action_combo(ctx)
         self.remove_keeper = button('Убрать оставляемый', self.remove_keeper_file,
                                     tip='Убрать файл в зелёной рамке. Его копии остаются, одна из них '
@@ -465,25 +474,18 @@ class GroupsPage(Page):
         self.remove_marked = button('Убрать отмеченные', lambda: self.remove(False), 'Danger',
                                     tip='Убрать копии с красной рамкой (клавиша Delete).')
         self.marked_label = label('', 'Muted')
-        self._same_width = same_width(self.remove_keeper, self.remove_all, self.remove_marked, self.action)
-        rl.addWidget(hrow(self.remove_keeper, self.remove_all, self.remove_marked, self.action, None,
-                          self.marked_label))
+        self._same_width = same_width(self.remove_keeper, self.remove_all, self.remove_marked, self.action,
+                                      height_of=self.search)
+        self.buttons_row = flow_row(self.remove_keeper, self.remove_all, self.remove_marked, self.action,
+                                    self.marked_label)
+        rl.addWidget(self.buttons_row)
         self.group_title = label('', 'CardName')
         self.group_meta = label('', 'Muted')
         self.group_meta.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         rl.addWidget(hrow(self.group_title, self.group_meta, None, spacing=14))
         self.table_view = LightTable('Выберите группу слева.')
         rl.addWidget(self.table_view, 1)
-        split.addWidget(right)
-        # The list keeps its width when the window is resized; the previews take the change.
-        split.setStretchFactor(0, 0)
-        split.setStretchFactor(1, 1)
-        split.setCollapsible(0, False)
-        split.setSizes([380, 900])
-        self.split = split
-        saved = ctx.cfg.get('ui', {}).get('groups_split')
-        if saved:
-            split.restoreState(QByteArray.fromBase64(saved.encode('ascii')))
+        split_lay.addWidget(right, 1)
         self.root.addWidget(split, 1)
         self.busy_widgets += [self.remove_marked, self.remove_all, self.remove_keeper]
         self.delete_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Delete), self)
@@ -494,6 +496,11 @@ class GroupsPage(Page):
         self.reload()
 
     ORDER_COLUMNS = {'copies': 0, 'waste': 1, 'name': 2}
+
+    def set_list_width(self, width):
+        """The rules column of «Пакетная очистка» changed its width (text size, theme): follow it."""
+        if width > 0 and (self.left.minimumWidth(), self.left.maximumWidth()) != (width, width):
+            self.left.setFixedWidth(width)
 
     def _header_sort(self, column, descending):
         key = {v: k for k, v in self.ORDER_COLUMNS.items()}[column]
@@ -576,8 +583,7 @@ class GroupsPage(Page):
 
     def ui_state(self):
         """What GroupsPage remembers between runs (saved by the main window on exit)."""
-        return {'groups_split': bytes(self.split.saveState().toBase64()).decode('ascii'),
-                'groups_order': self.order.currentData(), 'groups_kind': self.kind.currentData(),
+        return {'groups_order': self.order.currentData(), 'groups_kind': self.kind.currentData(),
                 'groups_desc': bool(self.descending)}
 
     def show_group(self):

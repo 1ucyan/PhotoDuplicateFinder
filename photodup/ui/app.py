@@ -70,6 +70,9 @@ def _window_class():
             plan = PlanPage(*args)
             self.pages = [ScanPage(*args), GroupsPage(*args), plan, FoldersPage(*args, plan), SimilarPage(*args),
                           DatesPage(*args), ImportPage(*args), JournalPage(*args), SettingsPage(*args)]
+            groups = next(p for p in self.pages if p.key == 'groups')
+            plan._fixed.changed.connect(groups.set_list_width)   # one width for both left columns
+            groups.set_list_width(plan.rules_scroll.minimumWidth())
             for page in self.pages:
                 self.stack.addWidget(page)
                 self.navlist.addItem(QListWidgetItem(page.nav_title))
@@ -234,6 +237,7 @@ def _window_class():
             ui['geometry'] = bytes(self.saveGeometry().toBase64()).decode('ascii')
             ui['columns'] = {**ui.get('columns', {}), **saved_layouts()}
             ui.update(next(p for p in self.pages if p.key == 'groups').ui_state())
+            ui.pop('groups_split', None)         # the divider of «Дубликаты» is gone (the list has a fixed width)
             try:
                 self.ctx.save(ui=ui)
             except Exception:
@@ -464,6 +468,26 @@ def _smoke_steps(app, errors, shown):
         widths = {w.width() for w in (groups.remove_keeper, groups.remove_all, groups.remove_marked, groups.action)}
         if len(widths) != 1:
             errors.append(f'duplicates buttons differ in width: {widths}')
+        # ...and are as high as the search field; a narrow window wraps them, never draws one over another,
+        # and the gap between neighbours stays the same
+        buttons = (groups.remove_keeper, groups.remove_all, groups.remove_marked, groups.action)
+        heights = {w.height() for w in buttons}
+        if heights != {groups.search.height()}:
+            errors.append(f'duplicates buttons {heights} px high, search field {groups.search.height()} px')
+        size = window.size()
+        for width in (window.minimumWidth(), size.width() + 200):
+            window.resize(width, size.height())
+            pump(80)
+            rects = [w.geometry() for w in buttons]
+            if any(a.intersects(b) for i, a in enumerate(rects) for b in rects[i + 1:]):
+                errors.append(f'duplicates buttons overlap at window width {window.width()}: {rects}')
+            if any(r.right() >= groups.buttons_row.width() for r in rects):
+                errors.append(f'duplicates buttons cut at window width {window.width()}')
+            gaps = {b.x() - a.right() - 1 for a, b in zip(rects, rects[1:]) if a.y() == b.y()}
+            if gaps - {groups.buttons_row.layout().spacing()}:
+                errors.append(f'duplicates buttons gaps {gaps} at window width {window.width()}')
+        window.resize(size)
+        pump(80)
         # a click on a column title sorts the groups and sets «Порядок групп»; a second click reverses
         groups.sorter._clicked(2)
         pump(50)
@@ -530,6 +554,19 @@ def _smoke_steps(app, errors, shown):
         if plan_page.rules_scroll.width() != rules_width:
             errors.append(f'rules column changed with the window: {rules_width} -> {plan_page.rules_scroll.width()}')
         window.resize(window.width() - 160, window.height())
+        pump(80)
+        # the list of «Дубликаты» is exactly as wide as the rules column and does not follow the window either
+        window.nav('groups')
+        pump(80)
+        if groups.left.width() != plan_page.rules_scroll.width():
+            errors.append(f'duplicates list {groups.left.width()} px, rules column {plan_page.rules_scroll.width()} px')
+        list_width = groups.left.width()
+        window.resize(window.width() + 160, window.height())
+        pump(80)
+        if groups.left.width() != list_width:
+            errors.append(f'duplicates list changed with the window: {list_width} -> {groups.left.width()}')
+        window.resize(window.width() - 160, window.height())
+        window.nav('plan')
         pump(80)
         # a click on a rule's box toggles it (the box is drawn by the program, see CheckListDelegate)
         from PySide6.QtCore import QEvent, QPointF
@@ -725,7 +762,7 @@ def _smoke_steps(app, errors, shown):
             errors.append('journal export wrote no rows')
         window.save_layout()
         ui = window.ctx.cfg.get('ui', {})
-        if not ui.get('geometry') or not ui.get('columns') or not ui.get('groups_split'):
+        if not ui.get('geometry') or not ui.get('columns') or not ui.get('groups_order'):
             errors.append(f'window layout not saved: {sorted(ui)}')
         # themed message dialog: build and close without waiting for a click
         from .widgets import MessageDialog

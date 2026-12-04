@@ -11,8 +11,8 @@ from PySide6.QtCore import (QByteArray, QEvent, QItemSelection, QItemSelectionMo
                             QRect, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal)
 from PySide6.QtGui import QAction, QColor, QFontMetrics, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
-                               QLabel, QListWidget, QMenu, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-                               QStyle, QStyledItemDelegate, QStyleOptionViewItem, QVBoxLayout, QWidget)
+                               QLabel, QLayout, QListWidget, QMenu, QProgressBar, QPushButton, QScrollArea,
+                               QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QVBoxLayout, QWidget)
 
 from .. import db as dbmod, settings
 from ..fsutil import Cancelled
@@ -112,10 +112,10 @@ def hrow(*widgets, spacing=8, stretch_at=None):
 
 
 class _SameWidth(QObject):
-    def __init__(self, widgets):
+    def __init__(self, widgets, height_of=None):
         super().__init__(widgets[0])
-        self.widgets = widgets
-        for w in widgets:
+        self.widgets, self.height_of = widgets, height_of
+        for w in widgets + ([height_of] if height_of is not None else []):
             w.installEventFilter(self)
         self.fit()
 
@@ -124,6 +124,11 @@ class _SameWidth(QObject):
         for w in self.widgets:
             if w.minimumWidth() != width or w.maximumWidth() != width:
                 w.setFixedWidth(width)
+        if self.height_of is not None:
+            height = self.height_of.sizeHint().height()
+            for w in self.widgets:
+                if w.minimumHeight() != height or w.maximumHeight() != height:
+                    w.setFixedHeight(height)
 
     def eventFilter(self, obj, event):
         if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
@@ -131,9 +136,93 @@ class _SameWidth(QObject):
         return False
 
 
-def same_width(*widgets):
-    """Give a row of buttons and lists one width, that of the widest; kept when the text size changes."""
-    return _SameWidth(list(widgets))
+def same_width(*widgets, height_of=None):
+    """Give a row of buttons and lists one width, that of the widest; kept when the text size changes.
+    With height_of, they also take that widget's height (a search field, say)."""
+    return _SameWidth(list(widgets), height_of)
+
+
+class FlowLayout(QLayout):
+    """Widgets in a row at their own size with a constant gap; what does not fit moves to the next line.
+
+    A QHBoxLayout given less than its minimum (the window's minimum size overrides the layout's) draws
+    fixed-width buttons over each other; this layout wraps them instead and asks for the extra height.
+    """
+
+    def __init__(self, parent=None, spacing=8):
+        super().__init__(parent)
+        self._items = []
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setSpacing(spacing)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, i):
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i):
+        return self._items.pop(i) if 0 <= i < len(self._items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._place(QRect(0, 0, width, 0), move=False)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._place(rect, move=True)
+
+    def sizeHint(self):
+        size = QSize()
+        for item in self._items:                    # everything on one line
+            if not item.isEmpty():
+                hint = item.sizeHint()
+                size = QSize(size.width() + hint.width() + (self.spacing() if size.width() else 0),
+                             max(size.height(), hint.height()))
+        m = self.contentsMargins()
+        return size + QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    def minimumSize(self):
+        size = QSize()
+        for item in self._items:                    # the widest single widget
+            if not item.isEmpty():
+                size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        return size + QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    def _place(self, rect, move):
+        m = self.contentsMargins()
+        area = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        gap = self.spacing()
+        x, y, line = area.x(), area.y(), 0
+        for item in self._items:
+            if item.isEmpty():
+                continue
+            hint = item.sizeHint()
+            if line and x + hint.width() > area.right() + 1:
+                x, y, line = area.x(), y + line + gap, 0
+            if move:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x += hint.width() + gap
+            line = max(line, hint.height())
+        return y + line - rect.y() + m.bottom()
+
+
+def flow_row(*widgets, spacing=8):
+    """A row of widgets that wraps to the next line in a narrow window (see FlowLayout)."""
+    w = QWidget()
+    lay = FlowLayout(w, spacing)
+    for x in widgets:
+        lay.addWidget(x)
+    return w
 
 
 def set_role(widget, role):

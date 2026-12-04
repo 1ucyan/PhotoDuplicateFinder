@@ -1,7 +1,7 @@
 """Pages: rule-based batch cleanup and the folder overlap view."""
 import os
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QHBoxLayout, QListWidget, QListWidgetItem,
                                QScrollArea, QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem,
@@ -23,8 +23,10 @@ class _FixedWidth(QObject):
     """Keeps the rules column exactly as wide as the longest rule of «Если папки не решили».
 
     The column does not follow the window: the plan on the right takes every change. Recomputed when
-    the list is shown and when the theme or the text size changes the font.
+    the list is shown and when the theme or the text size changes the font. `changed` carries the new
+    width: the list of «Дубликаты» takes the same.
     """
+    changed = Signal(int)
 
     def __init__(self, scroll, box, criteria):
         super().__init__(scroll)
@@ -41,6 +43,7 @@ class _FixedWidth(QObject):
         width = inner + self.scroll.verticalScrollBar().sizeHint().width() + 2 * self.scroll.frameWidth()
         if self.scroll.width() != width or self.scroll.minimumWidth() != width:
             self.scroll.setFixedWidth(width)
+            self.changed.emit(width)
 
     def eventFilter(self, obj, event):
         if event.type() in (QEvent.Type.Show, QEvent.Type.StyleChange, QEvent.Type.FontChange, QEvent.Type.Polish):
